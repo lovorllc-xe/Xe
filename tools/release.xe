@@ -3,13 +3,23 @@
 //     xe --run tools/release.xe            (or: xe --build tools/release.xe -o xe-release && ./xe-release)
 //
 // It asks for the Xe root folder (the repository: compiler/, std/, libraries/, platform/), then writes to <root>/dist:
-//   xe-<v>-linux-x86_64.tar.gz      bin/xe + lib/xelang + install.sh
-//   xe-<v>-windows-x86_64.zip       bin\xe.exe + lib\xelang
-//   xe-<v>-windows-arm64.zip        the same x86-64 xe.exe; Windows 11 on ARM runs it through its x64 emulation
-//   xe-<v>-macos-arm64.tar.gz       an x86-64 Mach-O xe; Apple Silicon Macs run it through Rosetta 2
+//   xe-<v>-linux-x86_64.tar.gz           bin/xe + lib/xelang + install.sh
+//   xe-<v>-windows-setup.exe             one installer .exe with a setup window (tools/setup.xe built with
+//                                        --windows-gui, the package appended): installs into %LOCALAPPDATA%\Programs\Xe,
+//                                        adds Xe to PATH, registers an uninstaller. x86-64; Windows 11 on ARM runs it
+//                                        (and the xe.exe it installs) through its x64 emulation
+//   xe-<v>-macos-arm64.dmg               one disk image (tools/isoimage.xel) with "Install Xe.app" (holding the whole
+//                                        package; dialogs from tools/macos/install.sh), "Uninstall Xe.app" and
+//                                        Read Me.txt. An x86-64 Mach-O xe that Apple Silicon runs through Rosetta 2
+// The version comes from compiler/main.xe. When that version is already out (a file in dist/ or a git tag vX.Y.Z has
+// it), the tool proposes the next patch version (2.3.0 -> 2.3.1, or type another) and writes it into the compiler,
+// the READMEs, docs/documentation.txt and the skill before building, so file names and `xe --version` agree.
 // Xe has no ARM64 code generator yet, so the ARM packages carry x86-64 programs (and so do the programs that
 // compiler builds). Needs the Linux tools Xe already uses: as/ld, and for the cross builds llvm-mc, llvm-dlltool,
-// lld-link, ld64.lld; plus tar, gzip and zip.
+// lld-link, ld64.lld; plus tar and gzip. The installer and the disk image are written by Xe code, without NSIS,
+// hdiutil or genisoimage.
+uses bytes
+uses isoimage
 
 fn quote(text: string): string
 begin
@@ -72,6 +82,119 @@ begin
     return str.slice(rest, 0, close)
 end
 
+// ---- versions ----
+
+// "2.3.0" -> its three numbers; -1 in the first one when the text is not a version.
+fn versionParts(text: string): [3]int
+begin
+    var parts: [3]int
+    parts[0] := -1
+    var index: int := 0
+    var value: int := 0
+    var digits: int := 0
+    for i := 0 to str.length(text) {
+        var c: int := 0
+        if i < str.length(text) { c := str.char(text, i) }
+        if c >= '0' && c <= '9' {
+            value := value * 10 + c - '0'
+            digits := digits + 1
+        }
+        else {
+            if digits = 0 || index > 2 || (c != '.' && i < str.length(text)) { return parts }
+            parts[index] := value
+            index := index + 1
+            value := 0
+            digits := 0
+        }
+    }
+    if index != 3 { parts[0] := -1 }
+    return parts
+end
+
+// 1 when version a is newer than b.
+fn newer(a: string, b: string): int
+begin
+    var x: [3]int := versionParts(a)
+    var y: [3]int := versionParts(b)
+    if x[0] < 0 { return 0 }
+    if y[0] < 0 { return 1 }
+    for i := 0 to 2 {
+        if x[i] != y[i] {
+            if x[i] > y[i] { return 1 }
+            return 0
+        }
+    }
+    return 0
+end
+
+// The newest version that is already out: release files in dist/ (xe-X.Y.Z-...) and git tags (vX.Y.Z or X.Y.Z).
+// "" when there is none.
+fn latestReleased(root: string, dist: string): string
+begin
+    var names: string := capture("ls " + quote(dist) + " 2>/dev/null; git -C " + quote(root) + " tag 2>/dev/null")
+    var latest: string := ""
+    var start: int := 0
+    for i := 0 to str.length(names) - 1 {
+        if str.char(names, i) = 10 {
+            var name: string := trimmed(str.slice(names, start, i))
+            start := i + 1
+            var candidate: string := ""
+            if str.length(name) > 3 && str.slice(name, 0, 3) = "xe-" {
+                var rest: string := str.slice(name, 3, str.length(name))
+                var dash: int := str.find(rest, "-")
+                if dash > 0 { candidate := str.slice(rest, 0, dash) }
+            }
+            else {
+                candidate := name
+                if str.length(name) > 1 && str.char(name, 0) = 'v' { candidate := str.slice(name, 1, str.length(name)) }
+            }
+            if versionParts(candidate)[0] >= 0 && newer(candidate, latest) = 1 { latest := candidate }
+        }
+    }
+    return latest
+end
+
+fn nextPatch(version: string): string
+begin
+    var parts: [3]int := versionParts(version)
+    return str.number(parts[0]) + "." + str.number(parts[1]) + "." + str.number(parts[2] + 1)
+end
+
+fn replaceAll(text: string, old: string, new: string): string
+begin
+    var out: string := str.builder("")
+    var rest: string := text
+    var at: int := str.find(rest, old)
+    while at >= 0 {
+        out := str.append(out, str.slice(rest, 0, at) + new)
+        rest := str.slice(rest, at + str.length(old), str.length(rest))
+        at := str.find(rest, old)
+    }
+    return str.append(out, rest)
+end
+
+// Replaces `old` with `new` in one file when it is there (only the given pattern, so changelogs keep their history).
+fn updateFile(path: string, old: string, new: string)
+begin
+    if exists(path) = 0 { return }
+    var text: string := file.read(path)
+    if str.find(text, old) < 0 { return }
+    file.write(path, replaceAll(text, old, new))
+    writeln("  updated ", path)
+end
+
+// Writes the new version everywhere it is spelled out: the compiler (xe --version), the READMEs, the
+// documentation's title line and the xe-lang skill.
+fn setVersion(root: string, old: string, new: string)
+begin
+    updateFile(root + "/compiler/main.xe", "return \"" + old + "\"", "return \"" + new + "\"")
+    updateFile(root + "/README.md", old, new)
+    updateFile(root + "/README-INSTALL-LINUX.txt", old, new)
+    updateFile(root + "/docs/documentation.txt", "XE " + old + "\n", "XE " + new + "\n")
+    updateFile(root + "/.claude/skills/xe-lang/SKILL.md", "Xe " + old + " is", "Xe " + new + " is")
+    updateFile(root + "/.claude/skills/xe-lang/references/syntax.md", "compiler, " + old + ")", "compiler, " + new + ")")
+end
+
 // compiler/SOURCES as a space-separated list of quoted paths.
 fn sources(root: string): string
 begin
@@ -108,20 +231,77 @@ begin
         run("chmod 0755 " + quote(stage + "/install.sh") + " " + quote(stage + "/uninstall.sh") + " " + quote(stage + "/bin/xe"))
     }
     if platform = "win" {
-        file.write(stage + "/INSTALL-WINDOWS.txt", "Xe for Windows (x86-64)\r\n\r\nUnzip anywhere and add the bin folder to PATH. xe.exe finds its libraries in ..\\lib\\xelang.\r\nBuilding programs needs the LLVM tools on PATH: llvm-mc, llvm-dlltool and lld-link\r\n(for example: winget install LLVM.LLVM).\r\n\r\n    xe --build hello.xe -o hello.exe\r\n")
+        file.write(stage + "/INSTALL-WINDOWS.txt", "Xe for Windows (x86-64)\r\n\r\nThe setup program put Xe here and added the bin folder to your PATH. xe.exe finds its libraries in\r\n..\\lib\\xelang. Building programs needs the LLVM tools on PATH: llvm-mc, llvm-dlltool and lld-link\r\n(for example: winget install LLVM.LLVM).\r\n\r\n    xe --build hello.xe -o hello.exe\r\n\r\nTo remove Xe: Settings > Apps > Installed apps > Xe, or run uninstall.cmd in this folder.\r\n")
     }
-    if platform = "macos" {
-        file.write(stage + "/INSTALL-MACOS.txt", "Xe for macOS\n\nUnpack anywhere and add the bin folder to PATH; xe finds its libraries in ../lib/xelang.\nBuilding programs needs llvm-mc and ld64.lld (brew install llvm lld).\n\n    xe --build hello.xe -o hello\n")
-        run("chmod 0755 " + quote(stage + "/bin/xe"))
-    }
+    if platform = "macos" { run("chmod 0755 " + quote(stage + "/bin/xe")) }
     return 1
 end
 
-fn zipFolder(work: string, name: string, target: string): int
+// Builds <folder>/<name>.app: Info.plist from tools/macos/Info.plist and the script as its executable.
+fn macApp(root: string, folder: string, name: string, identifier: string, script: string, version: string): int
 begin
-    run("rm -f " + quote(target))
-    if run("command -v zip") = 1 { return run("cd " + quote(work) + " && zip -qr " + quote(target) + " " + quote(name)) }
-    return run("cd " + quote(work) + " && bsdtar -a -cf " + quote(target) + " " + quote(name))
+    var contents: string := folder + "/" + name + ".app/Contents"
+    if run("mkdir -p " + quote(contents + "/MacOS") + " " + quote(contents + "/Resources")) = 0 { return 0 }
+    var plist: string := file.read(root + "/tools/macos/Info.plist")
+    plist := replaceAll(replaceAll(replaceAll(replaceAll(plist, "@NAME@", name), "@IDENTIFIER@", identifier), "@EXECUTABLE@", script), "@VERSION@", version)
+    file.write(contents + "/Info.plist", plist)
+    file.write(contents + "/PkgInfo", "APPL????")
+    file.write(contents + "/MacOS/" + script, replaceAll(file.read(root + "/tools/macos/" + script + ".sh"), "@VERSION@", version))
+    return run("chmod 0755 " + quote(contents + "/MacOS/" + script))
+end
+
+fn appendBuffer(target: *bytes.Buffer, source: *bytes.Buffer)
+begin
+    bytes.reserve(target, target.size + source.size)
+    runtime.mem.copy(target.data + target.size, source.data, source.size)
+    target.size := target.size + source.size
+end
+
+// Writes the Windows installer: the setup program (stub) followed by every file of the stage folder and a trailer
+// (the layout is described in tools/setup.xe).
+fn packInstaller(stub: string, stage: string, version: string, target: string): int
+begin
+    var out: *bytes.Buffer := bytes.read_file(stub)
+    if out = null { return 0 }
+    var start: int := out.size
+    var listing: string := capture("cd " + quote(stage) + " && find . -mindepth 1 \\( -type d -o -type f \\) -printf '%y %P\\n' | LC_ALL=C sort -k2")
+    var count: int := 0
+    for i := 0 to str.length(listing) - 1 {
+        if str.char(listing, i) = 10 { count := count + 1 }
+    }
+    bytes.append_string(out, "XESETUP1")
+    bytes.write_le(out, str.length(version), 8)
+    bytes.append_string(out, version)
+    bytes.write_le(out, count, 8)
+    var lineStart: int := 0
+    for i := 0 to str.length(listing) - 1 {
+        if str.char(listing, i) = 10 {
+            var line: string := str.slice(listing, lineStart, i)
+            lineStart := i + 1
+            var path: string := str.slice(line, 2, str.length(line))
+            if str.char(line, 0) = 'd' {
+                bytes.write_le(out, 1, 8)
+                bytes.write_le(out, str.length(path), 8)
+                bytes.append_string(out, path)
+                bytes.write_le(out, 0, 8)
+            }
+            else {
+                var content: *bytes.Buffer := bytes.read_file(stage + "/" + path)
+                if content = null { return 0 }
+                bytes.write_le(out, 0, 8)
+                bytes.write_le(out, str.length(path), 8)
+                bytes.append_string(out, path)
+                bytes.write_le(out, content.size, 8)
+                appendBuffer(out, content)
+                bytes.release(content)
+            }
+        }
+    }
+    bytes.write_le(out, start, 8)
+    bytes.append_string(out, "XESETUP1")
+    var ok: int := bytes.write_file(target, out)
+    bytes.release(out)
+    return ok
 end
 
 fn main(): int
@@ -139,6 +319,27 @@ begin
     }
     root := trimmed(capture("cd " + quote(root) + " && pwd"))
     var version: string := versionOf(root)
+    var dist: string := root + "/dist"
+    // a version that is already out gets the next patch number (or one typed in), written into the sources first
+    var released: string := latestReleased(root, dist)
+    if str.length(released) > 0 {
+        writeln("latest release: ", released, "    sources: ", version)
+        if newer(version, released) = 0 {
+            var proposed: string := nextPatch(released)
+            write(released, " is already out. Version for this release (empty = ", proposed, "): ")
+            var typed: string := ""
+            readln(typed)
+            typed := trimmed(typed)
+            if str.length(typed) > 0 { proposed := typed }
+            if versionParts(proposed)[0] < 0 || newer(proposed, released) = 0 {
+                writeln("error: ", proposed, " is not a version newer than ", released, " (use X.Y.Z)")
+                return 1
+            }
+            writeln("setting the version to ", proposed, ":")
+            setVersion(root, version, proposed)
+            version := proposed
+        }
+    }
     writeln("Xe ", version, " in ", root)
     // a compiler to build with: build/xe, then xe on PATH, else bootstrap from the seed
     var xe: string := root + "/build/xe"
@@ -150,7 +351,6 @@ begin
             xe := root + "/build/xe"
         }
     }
-    var dist: string := root + "/dist"
     var work: string := trimmed(capture("mktemp -d /tmp/xe-release.XXXXXX"))
     var files: string := sources(root)
     var envPrefix: string := "XE_HOME=" + quote(root) + " "
@@ -159,39 +359,29 @@ begin
     // ---- Linux x86-64 ----
     var name: string := "xe-" + version + "-linux-x86_64"
     var stage: string := work + "/" + name
-    writeln("[1/4] ", name, ".tar.gz")
+    writeln("[1/3] ", name, ".tar.gz")
     if run("mkdir -p " + quote(stage + "/bin") + " && " + envPrefix + quote(xe) + " --build" + files + " -q -o " + quote(stage + "/bin/xe")) = 1 && layout(root, stage, "linux") = 1 {
         if run("tar -C " + quote(work) + " --owner=0 --group=0 -czf " + quote(dist + "/" + name + ".tar.gz") + " " + quote(name)) = 0 { failed := failed + 1 }
     }
     else { failed := failed + 1 }
-    // ---- Windows x86-64 (and ARM64 through x64 emulation) ----
-    var winName: string := "xe-" + version + "-windows-x86_64"
+    // ---- Windows: one setup program (x86-64; Windows on ARM runs it through x64 emulation) ----
+    var winName: string := "xe-" + version + "-windows"
     var winStage: string := work + "/" + winName
-    writeln("[2/4] ", winName, ".zip")
-    var windowsBuilt: int := 0
-    if run("mkdir -p " + quote(winStage + "/bin") + " && " + envPrefix + quote(xe) + " --build" + files + " -p win -q -o " + quote(winStage + "/bin/xe.exe")) = 1 && layout(root, winStage, "win") = 1 {
-        windowsBuilt := 1
-        if zipFolder(work, winName, dist + "/" + winName + ".zip") = 0 { failed := failed + 1 }
+    var stub: string := work + "/setup-stub.exe"
+    writeln("[2/3] ", winName, "-setup.exe (x86-64; also runs on Windows 11 on ARM)")
+    if run("mkdir -p " + quote(winStage + "/bin") + " && " + envPrefix + quote(xe) + " --build" + files + " -p win -q -o " + quote(winStage + "/bin/xe.exe")) = 1 && layout(root, winStage, "win") = 1 && run(envPrefix + quote(xe) + " --build " + quote(root + "/tools/setup.xe") + " -p win --windows-gui -q -o " + quote(stub)) = 1 {
+        if packInstaller(stub, winStage, version, dist + "/" + winName + "-setup.exe") = 0 { failed := failed + 1 }
     }
     else { failed := failed + 1 }
-    var armName: string := "xe-" + version + "-windows-arm64"
-    writeln("[3/4] ", armName, ".zip (x86-64 xe.exe, runs under Windows on ARM x64 emulation)")
-    if windowsBuilt = 1 {
-        var armStage: string := work + "/" + armName
-        if run("cp -r " + quote(winStage) + " " + quote(armStage)) = 1 {
-            file.write(armStage + "/ARM64.txt", "This package contains the x86-64 build of Xe. Windows 11 on ARM runs x86-64 programs through its\r\nbuilt-in emulation, so xe.exe and the programs it builds work there unchanged. Xe has no native ARM64\r\ncode generator yet.\r\n")
-            if zipFolder(work, armName, dist + "/" + armName + ".zip") = 0 { failed := failed + 1 }
-        }
-        else { failed := failed + 1 }
-    }
-    else { failed := failed + 1 }
-    // ---- macOS (Apple Silicon through Rosetta 2) ----
+    // ---- macOS (Apple Silicon through Rosetta 2): one disk image with Install Xe.app (holding the whole package),
+    // Uninstall Xe.app and Read Me.txt ----
     var macName: string := "xe-" + version + "-macos-arm64"
     var macStage: string := work + "/" + macName
-    writeln("[4/4] ", macName, ".tar.gz (x86-64 Mach-O, runs on Apple Silicon through Rosetta 2)")
-    if run("mkdir -p " + quote(macStage + "/bin") + " && " + envPrefix + quote(xe) + " --build" + files + " -p macos -q -o " + quote(macStage + "/bin/xe")) = 1 && layout(root, macStage, "macos") = 1 {
-        file.write(macStage + "/APPLE-SILICON.txt", "This package contains the x86-64 build of Xe. Apple Silicon Macs run it through Rosetta 2\n(install it once with: softwareupdate --install-rosetta). Xe has no native ARM64 code generator yet.\nIf macOS blocks the download: xattr -dr com.apple.quarantine " + macName + "\n")
-        if run("tar -C " + quote(work) + " --owner=0 --group=0 -czf " + quote(dist + "/" + macName + ".tar.gz") + " " + quote(macName)) = 0 { failed := failed + 1 }
+    var payload: string := macStage + "/Install Xe.app/Contents/Resources/xe"
+    writeln("[3/3] ", macName, ".dmg (x86-64 Mach-O, runs on Apple Silicon through Rosetta 2)")
+    if run("mkdir -p " + quote(payload + "/bin") + " && " + envPrefix + quote(xe) + " --build" + files + " -p macos -q -o " + quote(payload + "/bin/xe")) = 1 && layout(root, payload, "macos") = 1 && macApp(root, macStage, "Install Xe", "dev.xe.install", "install", version) = 1 && macApp(root, macStage, "Uninstall Xe", "dev.xe.uninstall", "uninstall", version) = 1 {
+        file.write(macStage + "/Read Me.txt", "Xe " + version + " for macOS\n\nDouble-click \"Install Xe\". It asks where to install (default ~/.local), copies Xe there and adds it to\nyour PATH. No administrator password is needed.\n\nThe apps are not signed: the first time, right-click \"Install Xe\" and choose Open (on macOS 15, or if Open is\nmissing: System Settings > Privacy & Security > Open Anyway).\n\nThis is the x86-64 build of Xe; Apple Silicon Macs run it through Rosetta 2, which the installer offers to\ninstall. Building programs needs llvm-mc and ld64.lld (brew install llvm lld). Then, in a new Terminal window:\n\n    xe --version\n    xe --build hello.xe -o hello\n\n\"Uninstall Xe\" removes it again.\n")
+        if isoimage.write(macStage, "Xe " + version, dist + "/" + macName + ".dmg") = 0 { failed := failed + 1 }
     }
     else { failed := failed + 1 }
     run("cd " + quote(dist) + " && sha256sum xe-" + version + "-* | grep -v sha256 > SHA256SUMS-" + version + ".txt")

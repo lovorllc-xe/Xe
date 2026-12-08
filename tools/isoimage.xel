@@ -1,0 +1,520 @@
+// isoimage: writes a folder as an ISO 9660 disk image with Rock Ridge extensions (long names, permissions such as
+// the executable bit). tools/release.xe uses it for the macOS .dmg: macOS opens a plain read-only disk image like
+// this one as a mounted volume when it is double-clicked, exactly like an uncompressed .dmg made by hdiutil.
+//
+//     isoimage.write("/tmp/stage", "Xe 2.4.0", "dist/xe.dmg")   // 1 on success
+//
+// Layout: sectors 0-15 empty, 16 primary volume descriptor, 17 terminator, then the path tables, the directories
+// (breadth first), one sector holding the Rock Ridge "ER" entry, and the file contents. Listing the folder uses
+// `find`, so this runs where the release tool runs (Linux).
+uses bytes
+
+module isoimage
+begin
+    type Node: record
+    begin
+        name: string
+        iso: string
+        path: string
+        isDir: int
+        mode: int
+        size: int
+        parent: int
+        extent: int
+        length: int
+        number: int
+    end
+
+    global const SECTOR: int := 2048
+
+    fn put8(image: *bytes.Buffer, at: int, value: int)
+    begin
+        runtime.hw.write8(image.data + at, value & 255)
+    end
+
+    fn putLE(image: *bytes.Buffer, at: int, value: int, width: int)
+    begin
+        for i := 0 to width - 1 { put8(image, at + i, value >> (8 * i)) }
+    end
+
+    fn putBE(image: *bytes.Buffer, at: int, value: int, width: int)
+    begin
+        for i := 0 to width - 1 { put8(image, at + i, value >> (8 * (width - 1 - i))) }
+    end
+
+    // ISO 9660 "both-endian" numbers: little-endian copy followed by big-endian copy.
+    fn put733(image: *bytes.Buffer, at: int, value: int)
+    begin
+        putLE(image, at, value, 4)
+        putBE(image, at + 4, value, 4)
+    end
+
+    fn put723(image: *bytes.Buffer, at: int, value: int)
+    begin
+        putLE(image, at, value, 2)
+        putBE(image, at + 2, value, 2)
+    end
+
+    fn putText(image: *bytes.Buffer, at: int, text: string)
+    begin
+        for i := 0 to str.length(text) - 1 { put8(image, at + i, str.char(text, i)) }
+    end
+
+    fn putPadded(image: *bytes.Buffer, at: int, text: string, width: int)
+    begin
+        for i := 0 to width - 1 {
+            if i < str.length(text) { put8(image, at + i, str.char(text, i)) } else { put8(image, at + i, ' ') }
+        }
+    end
+
+    fn less(a: string, b: string): int
+    begin
+        var i: int := 0
+        while i < str.length(a) && i < str.length(b) {
+            if str.char(a, i) != str.char(b, i) {
+                if str.char(a, i) < str.char(b, i) { return 1 }
+                return 0
+            }
+            i := i + 1
+        }
+        if str.length(a) < str.length(b) { return 1 }
+        return 0
+    end
+
+    fn upper(c: int): int
+    begin
+        if c >= 'a' && c <= 'z' { return c - 32 }
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { return c }
+        return '_'
+    end
+
+    // A plain ISO 9660 name (A-Z 0-9 _, one dot for files, ";1" version); Rock Ridge carries the real name.
+    fn isoName(name: string, isDir: int): string
+    begin
+        var dot: int := -1
+        if isDir = 0 {
+            for i := 0 to str.length(name) - 1 {
+                if str.char(name, i) = '.' && i > 0 { dot := i }
+            }
+        }
+        var stem: string := str.builder("")
+        var stop: int := str.length(name)
+        if dot >= 0 { stop := dot }
+        var count: int := 0
+        for i := 0 to stop - 1 {
+            if count < 24 {
+                stem := str.append(stem, str.fromchar(upper(str.char(name, i))))
+                count := count + 1
+            }
+        }
+        if count = 0 { stem := "_" }
+        if isDir = 1 { return stem }
+        var extension: string := str.builder("")
+        if dot >= 0 {
+            count := 0
+            for i := dot + 1 to str.length(name) - 1 {
+                if count < 4 {
+                    extension := str.append(extension, str.fromchar(upper(str.char(name, i))))
+                    count := count + 1
+                }
+            }
+        }
+        return stem + "." + extension
+    end
+
+    fn octal(text: string): int
+    begin
+        var value: int := 0
+        for i := 0 to str.length(text) - 1 { value := value * 8 + str.char(text, i) - '0' }
+        return value
+    end
+
+    fn decimal(text: string): int
+    begin
+        var value: int := 0
+        for i := 0 to str.length(text) - 1 { value := value * 10 + str.char(text, i) - '0' }
+        return value
+    end
+
+    // The next space-separated field of a line, starting at *at; moves *at past it.
+    fn field(line: string, at: *int): string
+    begin
+        var start: int := *at
+        var i: int := start
+        while i < str.length(line) && str.char(line, i) != ' ' { i := i + 1 }
+        *at := i + 1
+        return str.slice(line, start, i)
+    end
+
+    fn suspLength(node: *isoimage.Node): int
+    begin
+        return 36 + 5 + str.length(node.name)
+    end
+
+    fn recordLength(nameLength: int, susp: int): int
+    begin
+        var length: int := 33 + nameLength
+        if nameLength % 2 = 0 { length := length + 1 }
+        return length + susp
+    end
+
+    // Writes one directory record at `at`; returns its length.
+    fn record(image: *bytes.Buffer, at: int, target: *isoimage.Node, fileId: string, idLength: int, nm: string, extra: string, stamp: [7]int): int
+    begin
+        var length: int := recordLength(idLength, 36 + str.length(extra))
+        if str.length(nm) > 0 { length := length + 5 + str.length(nm) }
+        put8(image, at, length)
+        put8(image, at + 1, 0)
+        put733(image, at + 2, target.extent)
+        put733(image, at + 10, target.length)
+        for i := 0 to 6 { put8(image, at + 18 + i, stamp[i]) }
+        if target.isDir = 1 { put8(image, at + 25, 2) } else { put8(image, at + 25, 0) }
+        put723(image, at + 28, 1)
+        put8(image, at + 32, idLength)
+        if idLength = 1 && str.length(fileId) = 0 { put8(image, at + 33, 0) }
+        else { putText(image, at + 33, fileId) }
+        var susp: int := at + 33 + idLength
+        if idLength % 2 = 0 { susp := susp + 1 }
+        // system use entries: anything extra (SP, CE in the root), then PX, then NM
+        for i := 0 to str.length(extra) - 1 { put8(image, susp + i, str.char(extra, i)) }
+        susp := susp + str.length(extra)
+        putText(image, susp, "PX")
+        put8(image, susp + 2, 36)
+        put8(image, susp + 3, 1)
+        put733(image, susp + 4, target.mode)
+        if target.isDir = 1 { put733(image, susp + 12, 2) } else { put733(image, susp + 12, 1) }
+        put733(image, susp + 20, 0)
+        put733(image, susp + 28, 0)
+        susp := susp + 36
+        if str.length(nm) > 0 {
+            putText(image, susp, "NM")
+            put8(image, susp + 2, 5 + str.length(nm))
+            put8(image, susp + 3, 1)
+            put8(image, susp + 4, 0)
+            putText(image, susp + 5, nm)
+        }
+        return length
+    end
+
+    fn write(folder: string, volume: string, target: string): int
+    begin
+        var listing: string := "/tmp/xe-isoimage-" + str.number(syscall.invoke3(39, 0, 0, 0)) + ".txt"
+        if process.run("cd '" + folder + "' && find . -mindepth 1 \\( -type d -o -type f \\) -printf '%y %m %s %P\\n' | LC_ALL=C sort -k4 > '" + listing + "'") != 0 { return 0 }
+        var text: string := file.read(listing)
+        process.run("rm -f '" + listing + "'")
+        var lines: int := 0
+        for i := 0 to str.length(text) - 1 {
+            if str.char(text, i) = 10 { lines := lines + 1 }
+        }
+        var nodes: *[65536]*isoimage.Node := alloc(8 * (lines + 1))
+        if lines + 1 > 65536 { return 0 }
+        var root: *isoimage.Node := alloc(sizeof(isoimage.Node))
+        root.name := ""
+        root.iso := ""
+        root.path := ""
+        root.isDir := 1
+        root.mode := 16877
+        root.parent := 0
+        root.size := 0
+        (*nodes)[0] := root
+        var count: int := 1
+        var start: int := 0
+        for i := 0 to str.length(text) - 1 {
+            if str.char(text, i) = 10 {
+                var line: string := str.slice(text, start, i)
+                start := i + 1
+                var at: int := 0
+                var kind: string := field(line, &at)
+                var mode: string := field(line, &at)
+                var size: string := field(line, &at)
+                var path: string := str.slice(line, at, str.length(line))
+                var node: *isoimage.Node := alloc(sizeof(isoimage.Node))
+                node.path := path
+                var slash: int := -1
+                for k := 0 to str.length(path) - 1 {
+                    if str.char(path, k) = '/' { slash := k }
+                }
+                node.name := str.slice(path, slash + 1, str.length(path))
+                node.parent := 0
+                if slash >= 0 {
+                    var parentPath: string := str.slice(path, 0, slash)
+                    for k := 1 to count - 1 {
+                        if (*nodes)[k].isDir = 1 && (*nodes)[k].path = parentPath { node.parent := k }
+                    }
+                }
+                node.size := 0
+                node.length := 0
+                node.extent := 0
+                node.number := 0
+                if kind = "d" {
+                    node.isDir := 1
+                    node.mode := 16384 + octal(mode)
+                }
+                else {
+                    node.isDir := 0
+                    node.mode := 32768 + octal(mode)
+                    node.size := decimal(size)
+                    node.length := node.size
+                }
+                (*nodes)[count] := node
+                count := count + 1
+            }
+        }
+        // unique ISO names per directory
+        for i := 1 to count - 1 {
+            var node: *isoimage.Node := (*nodes)[i]
+            var candidate: string := isoName(node.name, node.isDir)
+            var clash: int := 1
+            var attempt: int := 0
+            while clash = 1 {
+                clash := 0
+                for k := 1 to i - 1 {
+                    if (*nodes)[k].parent = node.parent && (*nodes)[k].iso = candidate { clash := 1 }
+                }
+                if clash = 1 {
+                    attempt := attempt + 1
+                    if node.isDir = 1 { candidate := "D" + str.number(i) + "_" + str.number(attempt) }
+                    else { candidate := "F" + str.number(i) + "_" + str.number(attempt) + "." }
+                }
+            }
+            if node.isDir = 0 { candidate := candidate + ";1" }
+            node.iso := candidate
+        }
+        // children of every directory, sorted by ISO name; directories in breadth-first order (the path table order)
+        var order: *[65536]int := alloc(8 * (count + 1))
+        var dirCount: int := 1
+        (*order)[0] := 0
+        root.number := 1
+        var children: *[65536]int := alloc(8 * (count + 1))
+        var scan: int := 0
+        while scan < dirCount {
+            var parent: int := (*order)[scan]
+            var n: int := 0
+            for k := 1 to count - 1 {
+                if (*nodes)[k].parent = parent && (*nodes)[k].isDir = 1 {
+                    var j: int := n
+                    while j > 0 && less((*nodes)[k].iso, (*nodes)[(*children)[j - 1]].iso) = 1 {
+                        (*children)[j] := (*children)[j - 1]
+                        j := j - 1
+                    }
+                    (*children)[j] := k
+                    n := n + 1
+                }
+            }
+            for j := 0 to n - 1 {
+                (*order)[dirCount] := (*children)[j]
+                (*nodes)[(*children)[j]].number := dirCount + 1
+                dirCount := dirCount + 1
+            }
+            scan := scan + 1
+        }
+        // directory sizes: records never cross a sector boundary
+        for d := 0 to dirCount - 1 {
+            var dir: *isoimage.Node := (*nodes)[(*order)[d]]
+            var used: int := recordLength(1, 36) + recordLength(1, 36)
+            if (*order)[d] = 0 { used := used + 7 + 28 }
+            for k := 1 to count - 1 {
+                if (*nodes)[k].parent = (*order)[d] {
+                    var length: int := recordLength(str.length((*nodes)[k].iso), suspLength((*nodes)[k]))
+                    if used % SECTOR + length > SECTOR { used := used + SECTOR - used % SECTOR }
+                    used := used + length
+                }
+            }
+            dir.length := (used + SECTOR - 1) / SECTOR * SECTOR
+        }
+        // path table size
+        var tableSize: int := 0
+        for d := 0 to dirCount - 1 {
+            var nameLength: int := str.length((*nodes)[(*order)[d]].iso)
+            if (*order)[d] = 0 { nameLength := 1 }
+            tableSize := tableSize + 8 + nameLength + nameLength % 2
+        }
+        var tableSectors: int := (tableSize + SECTOR - 1) / SECTOR
+        var lTable: int := 18
+        var mTable: int := lTable + tableSectors
+        var next: int := mTable + tableSectors
+        for d := 0 to dirCount - 1 {
+            var dir: *isoimage.Node := (*nodes)[(*order)[d]]
+            dir.extent := next
+            next := next + dir.length / SECTOR
+        }
+        // the ER sector follows the directories: sequential readers (libarchive) only follow forward references
+        var erSector: int := next
+        next := next + 1
+        for k := 1 to count - 1 {
+            var node: *isoimage.Node := (*nodes)[k]
+            if node.isDir = 0 {
+                node.extent := next
+                next := next + (node.size + SECTOR - 1) / SECTOR
+                if node.size = 0 { node.extent := 0 }
+            }
+        }
+        var total: int := next
+        var image: *bytes.Buffer := bytes.new()
+        bytes.reserve(image, total * SECTOR)
+        runtime.mem.set(image.data, 0, total * SECTOR)
+        image.size := total * SECTOR
+        // the time stamp of every record and the volume (UTC)
+        process.run("date -u +%Y%m%d%H%M%S > '" + listing + "'")
+        var now: string := str.slice(file.read(listing), 0, 14)
+        process.run("rm -f '" + listing + "'")
+        if str.length(now) != 14 { now := "20260101000000" }
+        var stamp: [7]int
+        stamp[0] := decimal(str.slice(now, 0, 4)) - 1900
+        stamp[1] := decimal(str.slice(now, 4, 6))
+        stamp[2] := decimal(str.slice(now, 6, 8))
+        stamp[3] := decimal(str.slice(now, 8, 10))
+        stamp[4] := decimal(str.slice(now, 10, 12))
+        stamp[5] := decimal(str.slice(now, 12, 14))
+        stamp[6] := 0
+        // primary volume descriptor
+        var pvd: int := 16 * SECTOR
+        put8(image, pvd, 1)
+        putText(image, pvd + 1, "CD001")
+        put8(image, pvd + 6, 1)
+        putPadded(image, pvd + 8, "", 32)
+        putPadded(image, pvd + 40, volume, 32)
+        put733(image, pvd + 80, total)
+        put723(image, pvd + 120, 1)
+        put723(image, pvd + 124, 1)
+        put723(image, pvd + 128, SECTOR)
+        put733(image, pvd + 132, tableSize)
+        putLE(image, pvd + 140, lTable, 4)
+        putBE(image, pvd + 148, mTable, 4)
+        put8(image, pvd + 156, 34)
+        put733(image, pvd + 158, root.extent)
+        put733(image, pvd + 166, root.length)
+        for i := 0 to 6 { put8(image, pvd + 174 + i, stamp[i]) }
+        put8(image, pvd + 181, 2)
+        put723(image, pvd + 184, 1)
+        put8(image, pvd + 188, 1)
+        putPadded(image, pvd + 190, volume, 128)
+        putPadded(image, pvd + 318, "XE", 128)
+        putPadded(image, pvd + 446, "XE RELEASE TOOL", 128)
+        putPadded(image, pvd + 574, "XE", 128)
+        putPadded(image, pvd + 702, "", 37)
+        putPadded(image, pvd + 739, "", 37)
+        putPadded(image, pvd + 776, "", 37)
+        putText(image, pvd + 813, now + "00")
+        put8(image, pvd + 829, 0)
+        putText(image, pvd + 830, now + "00")
+        put8(image, pvd + 846, 0)
+        putText(image, pvd + 847, "0000000000000000")
+        putText(image, pvd + 864, "0000000000000000")
+        put8(image, pvd + 881, 1)
+        // terminator
+        put8(image, 17 * SECTOR, 255)
+        putText(image, 17 * SECTOR + 1, "CD001")
+        put8(image, 17 * SECTOR + 6, 1)
+        // path tables (little-endian copy and big-endian copy)
+        var at: int := 0
+        for d := 0 to dirCount - 1 {
+            var dir: *isoimage.Node := (*nodes)[(*order)[d]]
+            var nameLength: int := str.length(dir.iso)
+            if (*order)[d] = 0 { nameLength := 1 }
+            var parentNumber: int := (*nodes)[dir.parent].number
+            put8(image, lTable * SECTOR + at, nameLength)
+            put8(image, mTable * SECTOR + at, nameLength)
+            putLE(image, lTable * SECTOR + at + 2, dir.extent, 4)
+            putBE(image, mTable * SECTOR + at + 2, dir.extent, 4)
+            putLE(image, lTable * SECTOR + at + 6, parentNumber, 2)
+            putBE(image, mTable * SECTOR + at + 6, parentNumber, 2)
+            if (*order)[d] != 0 {
+                putText(image, lTable * SECTOR + at + 8, dir.iso)
+                putText(image, mTable * SECTOR + at + 8, dir.iso)
+            }
+            at := at + 8 + nameLength + nameLength % 2
+        }
+        // Rock Ridge identification (ER), reached from the root's CE entry
+        var er: int := erSector * SECTOR
+        var erId: string := "RRIP_1991A"
+        var erDescription: string := "THE ROCK RIDGE INTERCHANGE PROTOCOL PROVIDES SUPPORT FOR POSIX FILE SYSTEM SEMANTICS"
+        var erSource: string := "PLEASE CONTACT DISC PUBLISHER FOR SPECIFICATION SOURCE.  SEE PUBLISHER IDENTIFIER IN PRIMARY VOLUME DESCRIPTOR FOR CONTACT INFORMATION."
+        var erLength: int := 8 + str.length(erId) + str.length(erDescription) + str.length(erSource)
+        putText(image, er, "ER")
+        put8(image, er + 2, erLength)
+        put8(image, er + 3, 1)
+        put8(image, er + 4, str.length(erId))
+        put8(image, er + 5, str.length(erDescription))
+        put8(image, er + 6, str.length(erSource))
+        put8(image, er + 7, 1)
+        putText(image, er + 8, erId + erDescription + erSource)
+        // SP and CE for the root's "." record, built as raw bytes
+        var rootExtra: *bytes.Buffer := bytes.new()
+        bytes.append_string(rootExtra, "SP")
+        bytes.push(rootExtra, 7)
+        bytes.push(rootExtra, 1)
+        bytes.push(rootExtra, 190)
+        bytes.push(rootExtra, 239)
+        bytes.push(rootExtra, 0)
+        bytes.append_string(rootExtra, "CE")
+        bytes.push(rootExtra, 28)
+        bytes.push(rootExtra, 1)
+        bytes.write_le(rootExtra, erSector, 4)
+        bytes.write_be(rootExtra, erSector, 4)
+        bytes.write_le(rootExtra, 0, 4)
+        bytes.write_be(rootExtra, 0, 4)
+        bytes.write_le(rootExtra, erLength, 4)
+        bytes.write_be(rootExtra, erLength, 4)
+        // directories
+        for d := 0 to dirCount - 1 {
+            var index: int := (*order)[d]
+            var dir: *isoimage.Node := (*nodes)[index]
+            var base: int := dir.extent * SECTOR
+            var used: int := 0
+            if index = 0 { used := used + recordWithExtra(image, base, dir, rootExtra, stamp) }
+            else { used := used + record(image, base, dir, "", 1, "", "", stamp) }
+            used := used + record(image, base + used, (*nodes)[dir.parent], "", 1, "", "", stamp)
+            put8(image, base + used - (recordLength(1, 36)) + 33, 1)
+            // entries sorted by ISO name
+            var n: int := 0
+            for k := 1 to count - 1 {
+                if (*nodes)[k].parent = index {
+                    var j: int := n
+                    while j > 0 && less((*nodes)[k].iso, (*nodes)[(*children)[j - 1]].iso) = 1 {
+                        (*children)[j] := (*children)[j - 1]
+                        j := j - 1
+                    }
+                    (*children)[j] := k
+                    n := n + 1
+                }
+            }
+            for j := 0 to n - 1 {
+                var child: *isoimage.Node := (*nodes)[(*children)[j]]
+                var length: int := recordLength(str.length(child.iso), suspLength(child))
+                if used % SECTOR + length > SECTOR { used := used + SECTOR - used % SECTOR }
+                record(image, base + used, child, child.iso, str.length(child.iso), child.name, "", stamp)
+                used := used + length
+            }
+        }
+        // file contents
+        for k := 1 to count - 1 {
+            var node: *isoimage.Node := (*nodes)[k]
+            if node.isDir = 0 && node.size > 0 {
+                var content: *bytes.Buffer := bytes.read_file(folder + "/" + node.path)
+                if content = null || content.size != node.size { return 0 }
+                runtime.mem.copy(image.data + node.extent * SECTOR, content.data, node.size)
+                bytes.release(content)
+            }
+        }
+        var ok: int := bytes.write_file(target, image)
+        bytes.release(image)
+        return ok
+    end
+
+    // The root's "." record: SP and CE come first in its system use area (they hold bytes that are not text).
+    fn recordWithExtra(image: *bytes.Buffer, at: int, target: *isoimage.Node, extra: *bytes.Buffer, stamp: [7]int): int
+    begin
+        var length: int := record(image, at, target, "", 1, "", "", stamp)
+        // move PX after the extra entries
+        var susp: int := at + 34
+        var px: *void := alloc(64)
+        runtime.mem.copy(px, image.data + susp, 36)
+        runtime.mem.copy(image.data + susp, extra.data, extra.size)
+        runtime.mem.copy(image.data + susp + extra.size, px, 36)
+        free(px)
+        length := length + extra.size
+        put8(image, at, length)
+        return length
+    end
+end
