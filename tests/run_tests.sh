@@ -3,6 +3,8 @@ set -Eeuo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 project_dir="$(cd -- "$script_dir/.." && pwd)"
+# tests find their fixtures relative to the repository (tests/fixtures/...), wherever this is started from
+cd -- "$project_dir"
 xe_command="${XE:-xe}"
 temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/xe-tests.XXXXXX")"
 

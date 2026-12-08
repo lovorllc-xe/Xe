@@ -50,7 +50,11 @@ rm -rf -- "$lib_dir/runtime" "$lib_dir/compiler/selfhosted-xe"
 printf 'Installed %s\n' "$("$bin_dir/xe" --version | tail -1)"
 printf '  compiler:  %s\n  libraries: %s\n' "$bin_dir/xe" "$lib_dir/libraries"
 case ":$PATH:" in
-    *":$bin_dir:"*) ;;
+    *":$bin_dir:"*)
+        found="$(command -v xe || true)"
+        if [[ -n "$found" && "$found" != "$bin_dir/xe" ]]; then
+            printf 'Warning: "xe" runs %s (%s), which comes before %s in PATH; remove it or put %s first.\n' "$found" "$("$found" --version 2>/dev/null | tail -1)" "$bin_dir" "$bin_dir" >&2
+        fi ;;
     *) printf 'Add %s to PATH to run xe.\n' "$bin_dir" ;;
 esac
 
