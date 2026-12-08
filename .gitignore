@@ -20,3 +20,6 @@ libs.zip
 
 #tools
 release.xe
+
+# graphify knowledge graph
+graphify-out/

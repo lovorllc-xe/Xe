@@ -14,7 +14,9 @@
 // of its storage. The initial values run at the start of main. Line numbers do not change: declarations are replaced
 // by blanks and the generated code is appended at the end of the source.
 //
-// A global name may not be reused for a parameter, local variable, field or function (the compiler reports it).
+// A parameter or local variable named like a global hides it in that function, and inside a module the module's own
+// functions and types hide a top-level global of the same name. Elsewhere a global name may not be reused for a
+// function, type or module (the compiler reports it).
 module desugar
 begin
     fn wordAt(source: string, at: int, word: string): int
@@ -86,6 +88,9 @@ begin
         bytes: int
         failed: int
         touched: int
+        // ";module.name;" for every function and type declared in a module: there that name means the module's own
+        // function or type, not a top-level global of the same name
+        moduleNames: string
     end
 
     fn find(table: *desugar.Table, key: string): int
@@ -326,6 +331,10 @@ begin
                                 var nameToken: [4]int := significant(source, item[2], item[3])
                                 if nameToken[0] = token.nameKind() { pending := str.slice(source, nameToken[1], nameToken[2]) }
                             }
+                            if (text = "fn" || text = "type") && depth = 1 && str.length(module) > 0 {
+                                var declared: [4]int := significant(source, item[2], item[3])
+                                if declared[0] = token.nameKind() { table.moduleNames := str.append(table.moduleNames, module + "." + str.slice(source, declared[1], declared[2]) + ";") }
+                            }
                         }
                         position := item[2]
                         line := item[3]
@@ -489,7 +498,8 @@ begin
                             var nameToken: [4]int := significant(source, item[2], item[3])
                             if nameToken[0] = token.nameKind() { pending := str.slice(source, nameToken[1], nameToken[2]) }
                         }
-                        if before[0] != 46 && inRecord = 0 && (inBody = 0 || shadowed(shadows, shadowCount, text) = 0) {
+                        // a parameter or local named like a global hides it, in the function's header (awaiting) and body
+                        if before[0] != 46 && inRecord = 0 && ((inBody = 0 && awaiting = 0) || shadowed(shadows, shadowCount, text) = 0) {
                             var next: [4]int := lexer.scan(source, item[2], item[3])
                             var index: int := -1
                             var consumedEnd: int := item[2]
@@ -505,7 +515,10 @@ begin
                             var simple: int := 0
                             if index < 0 {
                                 if str.length(module) > 0 { index := find(table, module + "." + text) }
-                                if index < 0 { index := find(table, text) }
+                                if index < 0 {
+                                    index := find(table, text)
+                                    if index >= 0 && str.length(module) > 0 && str.find(table.moduleNames, ";" + module + "." + text + ";") >= 0 { index := -1 }
+                                }
                                 simple := 1
                             }
                             if index >= 0 {
@@ -936,6 +949,7 @@ begin
         table.inits := alloc(4096 * 8)
         table.offsets := alloc(4096 * 8)
         table.modules := alloc(4096 * 8)
+        table.moduleNames := str.builder(";")
         var stripped: string := collect(source, table)
         if table.failed = 1 { return "" }
         if table.count = 0 { return stripped }

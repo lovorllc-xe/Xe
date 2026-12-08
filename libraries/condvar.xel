@@ -1,23 +1,39 @@
-// condvar: condition variables paired with mutex.xel mutexes.
+// condvar: condition variables paired with mutex.xel mutexes. signal and broadcast enter the kernel only when a
+// thread is waiting.
 uses futex
 uses mutex
 
 module condvar
 begin
+    // [0] sequence, [8] number of waiting threads
     fn new(): *void
     begin
-        var c: *void := alloc(8)
+        var c: *void := alloc(16)
         atomic.store(c, 0)
+        atomic.store(waiters(c), 0)
         return c
+    end
+
+    fn waiters(c: *void): *void
+    begin
+        return cast.ptr(cast.addr(c) + 8)
+    end
+
+    fn add(cell: *void, delta: int)
+    begin
+        var current: int := atomic.load(cell)
+        while atomic.compare_exchange(cell, current, current + delta) = 0 { current := atomic.load(cell) }
     end
 
     // Atomically releases m, waits for a signal, then re-acquires m. Spurious wakeups are possible:
     // always wait inside a loop that re-checks the condition.
     fn wait(c: *void, m: *void)
     begin
+        add(waiters(c), 1)
         var sequence: int := atomic.load(c)
         mutex.unlock(m)
         futex.wait(c, sequence & 2147483647)
+        add(waiters(c), -1)
         mutex.lock(m)
     end
 
@@ -30,12 +46,12 @@ begin
     fn signal(c: *void)
     begin
         bump(c)
-        futex.wake(c, 1)
+        if atomic.load(waiters(c)) > 0 { futex.wake(c, 1) }
     end
 
     fn broadcast(c: *void)
     begin
         bump(c)
-        futex.wake_all(c)
+        if atomic.load(waiters(c)) > 0 { futex.wake_all(c) }
     end
 end

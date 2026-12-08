@@ -1,0 +1,6 @@
+// expect: operator '+' cannot be applied to 'string' and 'int'; convert the numb
+fn main(): int
+begin
+    var s: string := "n" + 5
+    return 0
+end

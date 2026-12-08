@@ -5,9 +5,16 @@ begin
     //     recycled through per-class free lists.
     //   * Large objects get their own page runs, returned to the OS on free.
     //   * gc.begin/gc.end regions are chunked bump arenas released in bulk; every thread has its own region stack.
-    //   * Thread state (main: .LxeMainThread; workers: a heap record) is 4160 bytes:
+    //   * Thread state (main: .LxeMainThread, 4160 bytes; workers: a heap record of 4688 bytes):
     //     +0 tid, +8 stack block, +16 result, +24 clone tid word, +32 exiting, +40 parked epoch,
-    //     +48 region depth, +56 parked rsp, +64 region stack (128 entries of 32 bytes).
+    //     +48 region depth, +56 parked rsp, +64 region stack (128 entries of 32 bytes),
+    //     +4160 small-block cache heads (33 classes), +4424 their counts.
+    //   * Small-block caches: in a worker thread (one with its own record: not the main thread, not Windows or
+    //     foreign threads, which all map to .LxeMainThread), free() keeps blocks of up to 512 bytes in that thread's
+    //     cache (64 per class) and alloc() takes them back without the heap lock. A cached block stays marked allocated, is
+    //     linked through its first user word and tagged at [block+16], so a second free() of it is still ignored.
+    //     The records are collector roots, so cached blocks survive collections; thread.join returns a finished
+    //     thread's cache through free().
     //     A worker stack is 1 MiB aligned inside a heap block; its lowest words hold the record and a magic, so
     //     .LxeCurrentThread finds the record from rsp. Other stacks (the main thread, foreign threads) use .LxeMainThread.
     //   * With threads alive (Linux), a collection stops the world: every other thread gets SIGPWR and parks in
@@ -81,6 +88,8 @@ begin
 .align 64
 .LxeMainThread:
 .skip 4160
+.LxeCachesUsed:
+.quad 0
 .section .text
 "
     end
@@ -191,6 +200,7 @@ begin
 .LxeMemLockDone:
  ret
 .LxeMemLockRelease:
+# release
  mov qword ptr [rip+.LxeMemLock], 0
  ret
 .LxeMemClass:
@@ -343,6 +353,45 @@ xe.alloc:
  mov rax, 1099511627776
  cmp rdi, rax
  ja .LxeAllocFail0
+ cmp qword ptr [rip+.LxeCachesUsed], 0
+ je .LxeAllocLock
+ cmp qword ptr [rip+.LxeRegionsActive], 0
+ jne .LxeAllocLock
+ cmp rdi, 473
+ ja .LxeAllocLock
+ lea r13, [rdi+39]
+ and r13, -16
+ mov r14, r13
+ shr r14, 4
+ call .LxeCurrentThread
+ lea rdx, [rip+.LxeMainThread]
+ cmp rax, rdx
+ je .LxeAllocLock
+ mov rbx, qword ptr [rax+r14*8+4160]
+ test rbx, rbx
+ jz .LxeAllocLock
+ mov rdx, qword ptr [rbx+24]
+ mov qword ptr [rax+r14*8+4160], rdx
+ dec qword ptr [rax+r14*8+4424]
+ lea rdi, [rbx+8]
+ lea rcx, [r13-8]
+ shr rcx, 3
+ xor eax, eax
+ rep stosq
+ lea rax, [r13-24]
+ mov qword ptr [rbx], rax
+ lea rax, [rbx+24]
+ mov rdx, rax
+ shr rdx, 4
+ imul rdx, rdx, 1640531527
+ shr rdx, 20
+ and edx, 4095
+ lea rcx, [rip+.LxeLengthKeys]
+ cmp qword ptr [rcx+rdx*8], rax
+ jne .LxeAllocReturn
+ mov qword ptr [rcx+rdx*8], 0
+ jmp .LxeAllocReturn
+.LxeAllocLock:
  call .LxeMemLockAcquire
  cmp qword ptr [rip+.LxeMemBase], 0
  jne .LxeAllocReady
@@ -546,7 +595,10 @@ xe.alloc:
  shr rdx, 20
  and edx, 4095
  lea rcx, [rip+.LxeLengthKeys]
+ cmp qword ptr [rcx+rdx*8], rax
+ jne .LxeAllocKeepLength
  mov qword ptr [rcx+rdx*8], 0
+.LxeAllocKeepLength:
  mov r12, rax
  call .LxeMemLockRelease
  mov rax, r12
@@ -575,6 +627,93 @@ xe.alloc:
  push rbx
  push r12
  mov rbx, rdi
+ cmp qword ptr [rip+.LxeThreadsActive], 0
+ je .LxeFreeLock
+ mov rax, rbx
+ sub rax, qword ptr [rip+.LxeMemBase]
+ jb .LxeFreeLock
+ mov rcx, qword ptr [rip+.LxeMemTop]
+ sub rcx, qword ptr [rip+.LxeMemBase]
+ cmp rax, rcx
+ jae .LxeFreeLock
+ mov r8, rax
+ shr r8, 16
+ mov rcx, qword ptr [rip+.LxeMemInfo]
+ mov r9, qword ptr [rcx+r8*8]
+ test r9, r9
+ jle .LxeFreeLock
+ cmp r9, 512
+ ja .LxeFreeLock
+ and eax, 65535
+ mov rcx, r9
+ shr rcx, 4
+ lea rdx, [rip+.LxeClassRecip]
+ imul rax, qword ptr [rdx+rcx*8]
+ shr rax, 48
+ mov r10, r8
+ shl r10, 10
+ add r10, qword ptr [rip+.LxeMemBits]
+ mov rdx, rax
+ shr rdx, 6
+ mov rdx, qword ptr [r10+rdx*8]
+ bt rdx, rax
+ jnc .LxeFreeQuiet
+ imul rax, r9
+ mov rdx, r8
+ shl rdx, 16
+ add rdx, qword ptr [rip+.LxeMemBase]
+ add rax, rdx
+ mov rdx, 6360297913669878596
+ cmp qword ptr [rax+16], rdx
+ je .LxeFreeQuiet
+ mov r12, rax
+ call .LxeCurrentThread
+ lea rdx, [rip+.LxeMainThread]
+ cmp rax, rdx
+ je .LxeFreeLock
+ cmp qword ptr [rax+rcx*8+4424], 64
+ jae .LxeFreeLock
+ mov rdx, qword ptr [rax+rcx*8+4160]
+ mov qword ptr [r12+24], rdx
+ mov qword ptr [rax+rcx*8+4160], r12
+ inc qword ptr [rax+rcx*8+4424]
+ mov rdx, 6360297913669878596
+ mov qword ptr [r12+16], rdx
+ mov qword ptr [rip+.LxeCachesUsed], 1
+.LxeFreeQuiet:
+ pop r12
+ pop rbx
+ pop rbp
+ ret
+.LxeCacheFlush:
+ push rbx
+ push r12
+ push r13
+ mov r12, rdi
+ xor r13d, r13d
+.LxeCacheFlushClass:
+ cmp r13, 33
+ jae .LxeCacheFlushDone
+.LxeCacheFlushBlock:
+ mov rbx, qword ptr [r12+r13*8+4160]
+ test rbx, rbx
+ jz .LxeCacheFlushNext
+ mov rax, qword ptr [rbx+24]
+ mov qword ptr [r12+r13*8+4160], rax
+ mov qword ptr [rbx+16], 0
+ lea rdi, [rbx+24]
+ call xe.free
+ jmp .LxeCacheFlushBlock
+.LxeCacheFlushNext:
+ mov qword ptr [r12+r13*8+4424], 0
+ inc r13
+ jmp .LxeCacheFlushClass
+.LxeCacheFlushDone:
+ pop r13
+ pop r12
+ pop rbx
+ ret
+.LxeFreeLock:
  call .LxeMemLockAcquire
  mov rax, rbx
  sub rax, qword ptr [rip+.LxeMemBase]
@@ -727,6 +866,7 @@ xe.alloc.aligned:
  call .LxeCurrentThread
  mov rcx, qword ptr [rip+.LxeGcEpoch]
  mov qword ptr [rax+56], rsp
+# release
  mov qword ptr [rax+40], rcx
 .LxeGcSigWait:
  push rcx
@@ -837,6 +977,7 @@ xe.alloc.aligned:
  syscall
  jmp .LxeGcWorldWait
 .LxeGcWorldStopped:
+# acquire
  call .LxeGcCollect
  lock inc qword ptr [rip+.LxeGcEpoch]
  lea rdi, [rip+.LxeGcEpoch]
@@ -845,6 +986,7 @@ xe.alloc.aligned:
  xor r10d, r10d
  mov eax, 202
  syscall
+# release
  mov qword ptr [rip+.LxeThreadLock], 0
  add rsp, 8
  pop r11

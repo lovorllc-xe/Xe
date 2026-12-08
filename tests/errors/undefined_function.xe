@@ -1,0 +1,5 @@
+// expect: call to undefined function 'nothing'
+fn main(): int
+begin
+    return nothing(3)
+end

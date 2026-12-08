@@ -1,0 +1,6 @@
+// expect: no label 'nowhere:' in this function
+fn main(): int
+begin
+    goto nowhere
+    return 0
+end

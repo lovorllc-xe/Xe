@@ -1,0 +1,8 @@
+// expect: 'goto' cannot be used in a function that contains 'defer' or 'gc.begin
+fn main(): int
+begin
+    defer writeln("x")
+again:
+    goto again
+    return 0
+end

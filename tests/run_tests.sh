@@ -32,7 +32,11 @@ if ! command -v "$xe_command" >/dev/null 2>&1; then
     exit 127
 fi
 
-mapfile -d '' test_files < <(find "$script_dir" -type f -name '*.xe' -print0 | sort -z)
+mapfile -d '' test_files < <(find "$script_dir" -type f -name '*.xe' -not -path "$script_dir/errors/*" -not -path "$script_dir/crashes/*" -print0 | sort -z)
+# tests/crashes/*.xe must build, then stop with a nonzero status and the message on their first line
+mapfile -d '' crash_files < <(find "$script_dir/crashes" -type f -name '*.xe' -print0 2>/dev/null | sort -z)
+# tests/errors/*.xe must fail to compile with the message on their first line ("// expect: <part of the message>")
+mapfile -d '' error_files < <(find "$script_dir/errors" -type f -name '*.xe' -print0 2>/dev/null | sort -z)
 if ((${#test_files[@]} == 0)); then
     printf '[FAILED] No .xe tests found in %s\n' "$script_dir" >&2
     exit 1
@@ -89,6 +93,51 @@ for source_file in "${test_files[@]}"; do
     printf '[PASSED] %s — time %s\n' "$test_name" "$elapsed"
     passed=$((passed + 1))
 done
+
+diagnostics_passed=0
+for source_file in "${error_files[@]}"; do
+    test_name="errors/$(basename -- "$source_file")"
+    expected="$(head -n 1 -- "$source_file" | sed 's|^// expect: ||')"
+    build_log="$temp_dir/error.build.log"
+    if "$xe_command" --check "$source_file" --library-path "$project_dir/libraries" >"$build_log" 2>&1; then
+        printf '[FAILED] %s — compiled, but should fail with: %s\n' "$test_name" "$expected"
+        failed=$((failed + 1))
+    elif ! grep -qF -- "$expected" "$build_log"; then
+        printf '[FAILED] %s — expected the message: %s\n' "$test_name" "$expected"
+        cat "$build_log" >&2
+        failed=$((failed + 1))
+    else
+        diagnostics_passed=$((diagnostics_passed + 1))
+        passed=$((passed + 1))
+    fi
+done
+crashes_passed=0
+for source_file in "${crash_files[@]}"; do
+    test_name="crashes/$(basename -- "$source_file")"
+    expected="$(head -n 1 -- "$source_file" | sed 's|^// expect: ||')"
+    executable="$temp_dir/crash.xee"
+    if ! "$xe_command" --build "$source_file" --library-path "$project_dir/libraries" -o "$executable" >"$temp_dir/crash.build.log" 2>&1; then
+        printf '[FAILED] %s — compile failed\n' "$test_name"
+        cat "$temp_dir/crash.build.log" >&2
+        failed=$((failed + 1))
+    elif "$executable" >"$temp_dir/crash.run.log" 2>&1; then
+        printf '[FAILED] %s — exited 0, but should stop with: %s\n' "$test_name" "$expected"
+        failed=$((failed + 1))
+    elif ! grep -qF -- "$expected" "$temp_dir/crash.run.log"; then
+        printf '[FAILED] %s — expected the message: %s\n' "$test_name" "$expected"
+        cat "$temp_dir/crash.run.log" >&2
+        failed=$((failed + 1))
+    else
+        crashes_passed=$((crashes_passed + 1))
+        passed=$((passed + 1))
+    fi
+done
+if ((${#crash_files[@]} > 0)); then
+    printf '[PASSED] %d of %d run-time error tests (tests/crashes)\n' "$crashes_passed" "${#crash_files[@]}"
+fi
+if ((${#error_files[@]} > 0)); then
+    printf '[PASSED] %d of %d compile-error tests (tests/errors)\n' "$diagnostics_passed" "${#error_files[@]}"
+fi
 
 printf '\nTests: %d passed, %d failed, %d skipped\n' "$passed" "$failed" "$skipped"
 ((failed == 0))

@@ -1,0 +1,296 @@
+// pqc: post-quantum public-key cryptography from the system OpenSSL (3.5 or newer): key encapsulation with ML-KEM
+// (FIPS 203) and signatures with ML-DSA (FIPS 204) and SLH-DSA (FIPS 205). Hybrid and classical algorithms use the
+// same calls, so switching algorithms is a one-word change.
+//
+//   Key exchange (the receiver publishes a public key, the sender gets a shared secret and a ciphertext to send):
+//     var receiver: *pqc.Key := pqc.generate("ML-KEM-768")         // also ML-KEM-512, ML-KEM-1024, X25519MLKEM768
+//     var published: *bytes.Buffer := pqc.public_key(receiver)
+//     var sent: *pqc.Encapsulation := pqc.encapsulate(pqc.load_public("ML-KEM-768", published))
+//     var secret: *bytes.Buffer := pqc.decapsulate(receiver, sent.ciphertext)   // equal to sent.secret
+//   Use the 32-byte secret as a key for crypt.seal (AES-256-GCM / ChaCha20-Poly1305).
+//
+//   Signatures:
+//     var signer: *pqc.Key := pqc.generate("ML-DSA-65")            // also ML-DSA-44/87, SLH-DSA-SHA2-128s, Ed25519
+//     var signature: *bytes.Buffer := pqc.sign(signer, message)
+//     pqc.verify(pqc.load_public("ML-DSA-65", pqc.public_key(signer)), message, signature)   // 1 when valid
+//
+// Every call returns null / 0 on failure and pqc.problem() says why. Free keys with pqc.release.
+uses openssl
+uses ffi
+uses bytes
+
+module pqc
+begin
+    type Key: record
+    begin
+        handle: int
+        algorithm: string
+    end
+
+    type Encapsulation: record
+    begin
+        ciphertext: *bytes.Buffer
+        secret: *bytes.Buffer
+    end
+
+    global last_problem: string := ""
+
+    fn problem(): string
+    begin
+        return last_problem
+    end
+
+    fn fail(message: string): int
+    begin
+        var detail: string := openssl.last_error()
+        if str.length(detail) > 0 { last_problem := message + " (" + detail + ")" }
+        else { last_problem := message }
+        return 0
+    end
+
+    fn c1(name: string, a: int): int
+    begin
+        return ffi.call1(openssl.crypto(name), a)
+    end
+
+    fn c2(name: string, a: int, b: int): int
+    begin
+        return ffi.call2(openssl.crypto(name), a, b)
+    end
+
+    fn c3(name: string, a: int, b: int, c: int): int
+    begin
+        return ffi.call3(openssl.crypto(name), a, b, c)
+    end
+
+    fn c5(name: string, a: int, b: int, c: int, d: int, e: int): int
+    begin
+        return ffi.call5(openssl.crypto(name), a, b, c, d, e)
+    end
+
+    fn ready(): int
+    begin
+        last_problem := ""
+        if openssl.available() = 0 { return fail(openssl.problem()) }
+        openssl.clear_errors()
+        return 1
+    end
+
+    fn wrap(handle: int, algorithm: string): *pqc.Key
+    begin
+        var key: *pqc.Key := alloc(sizeof(pqc.Key))
+        key.handle := handle
+        key.algorithm := algorithm
+        return key
+    end
+
+    // A buffer with a copy of size bytes at address.
+    fn copy_out(address: int, size: int): *bytes.Buffer
+    begin
+        var result: *bytes.Buffer := bytes.new()
+        bytes.reserve(result, size + 1)
+        if size > 0 { runtime.mem.copy(result.data, cast.ptr(address), size) }
+        result.size := size
+        return result
+    end
+
+    // A new key pair of the algorithm ("ML-KEM-768", "ML-DSA-65", "X25519MLKEM768", "SLH-DSA-SHA2-128s", ...).
+    fn generate(algorithm: string): *pqc.Key
+    begin
+        if ready() = 0 { return null }
+        var ctx: int := c3("EVP_PKEY_CTX_new_from_name", 0, ffi.cstr(algorithm), 0)
+        if ctx = 0 {
+            fail("unknown algorithm " + algorithm + " (post-quantum algorithms need OpenSSL 3.5 or newer)")
+            return null
+        }
+        var out: *void := ffi.block(8)
+        var made: int := 0
+        if ffi.int32(c1("EVP_PKEY_keygen_init", ctx)) = 1 && ffi.int32(c2("EVP_PKEY_keygen", ctx, cast.addr(out))) = 1 { made := ffi.get64(out, 0) }
+        c1("EVP_PKEY_CTX_free", ctx)
+        free(out)
+        if made = 0 {
+            fail("cannot generate a " + algorithm + " key")
+            return null
+        }
+        return wrap(made, algorithm)
+    end
+
+    // The public key in its standard encoding (what to publish or send).
+    fn public_key(key: *pqc.Key): *bytes.Buffer
+    begin
+        if key = null || ready() = 0 { return null }
+        var out: *void := ffi.block(8)
+        var size: int := c2("EVP_PKEY_get1_encoded_public_key", key.handle, cast.addr(out))
+        var result: *bytes.Buffer := null
+        var address: int := ffi.get64(out, 0)
+        if size > 0 && address != 0 {
+            result := copy_out(address, size)
+            c3("CRYPTO_free", address, 0, 0)
+        }
+        free(out)
+        if result != null { return result }
+        // signature keys have no "encoded" form: their raw public key is the standard encoding
+        openssl.clear_errors()
+        var length: *void := ffi.block(8)
+        if ffi.int32(c3("EVP_PKEY_get_raw_public_key", key.handle, 0, cast.addr(length))) = 1 {
+            result := bytes.new()
+            bytes.reserve(result, ffi.get64(length, 0) + 1)
+            if ffi.int32(c3("EVP_PKEY_get_raw_public_key", key.handle, cast.addr(result.data), cast.addr(length))) = 1 { result.size := ffi.get64(length, 0) }
+            else { result := null }
+        }
+        free(length)
+        if result = null { fail("cannot export the " + key.algorithm + " public key") }
+        return result
+    end
+
+    // The private key bytes (keep them secret; null for algorithms that cannot export them raw).
+    fn private_key(key: *pqc.Key): *bytes.Buffer
+    begin
+        if key = null || ready() = 0 { return null }
+        var size: *void := ffi.block(8)
+        if ffi.int32(c3("EVP_PKEY_get_raw_private_key", key.handle, 0, cast.addr(size))) != 1 {
+            fail("cannot export the " + key.algorithm + " private key")
+            free(size)
+            return null
+        }
+        var length: int := ffi.get64(size, 0)
+        var result: *bytes.Buffer := bytes.new()
+        bytes.reserve(result, length + 1)
+        c3("EVP_PKEY_get_raw_private_key", key.handle, cast.addr(result.data), cast.addr(size))
+        result.size := ffi.get64(size, 0)
+        free(size)
+        return result
+    end
+
+    // A public key received from someone else (the bytes public_key gave them).
+    fn load_public(algorithm: string, data: *bytes.Buffer): *pqc.Key
+    begin
+        if data = null || ready() = 0 { return null }
+        var handle: int := c5("EVP_PKEY_new_raw_public_key_ex", 0, ffi.cstr(algorithm), 0, cast.addr(data.data), data.size)
+        if handle = 0 {
+            // algorithms without a raw form (hybrids): start from a fresh key of the type and set the encoding
+            var template: *pqc.Key := generate(algorithm)
+            if template = null { return null }
+            openssl.clear_errors()
+            if ffi.int32(c3("EVP_PKEY_set1_encoded_public_key", template.handle, cast.addr(data.data), data.size)) = 1 { return template }
+            release(template)
+            fail("not a valid " + algorithm + " public key")
+            return null
+        }
+        return wrap(handle, algorithm)
+    end
+
+    // A private key from the bytes private_key gave.
+    fn load_private(algorithm: string, data: *bytes.Buffer): *pqc.Key
+    begin
+        if data = null || ready() = 0 { return null }
+        var handle: int := c5("EVP_PKEY_new_raw_private_key_ex", 0, ffi.cstr(algorithm), 0, cast.addr(data.data), data.size)
+        if handle = 0 {
+            fail("not a valid " + algorithm + " private key")
+            return null
+        }
+        return wrap(handle, algorithm)
+    end
+
+    // Sender side of a key exchange: a fresh shared secret and the ciphertext that carries it to the key's owner.
+    fn encapsulate(publicKey: *pqc.Key): *pqc.Encapsulation
+    begin
+        if publicKey = null || ready() = 0 { return null }
+        var ctx: int := c3("EVP_PKEY_CTX_new_from_pkey", 0, publicKey.handle, 0)
+        var sizes: *void := ffi.block(16)
+        var result: *pqc.Encapsulation := null
+        if ctx != 0 && ffi.int32(c2("EVP_PKEY_encapsulate_init", ctx, 0)) = 1 && ffi.int32(c5("EVP_PKEY_encapsulate", ctx, 0, cast.addr(sizes), 0, cast.addr(sizes) + 8)) = 1 {
+            var ciphertext: *bytes.Buffer := bytes.new()
+            var secret: *bytes.Buffer := bytes.new()
+            bytes.reserve(ciphertext, ffi.get64(sizes, 0) + 1)
+            bytes.reserve(secret, ffi.get64(sizes, 8) + 1)
+            if ffi.int32(c5("EVP_PKEY_encapsulate", ctx, cast.addr(ciphertext.data), cast.addr(sizes), cast.addr(secret.data), cast.addr(sizes) + 8)) = 1 {
+                ciphertext.size := ffi.get64(sizes, 0)
+                secret.size := ffi.get64(sizes, 8)
+                result := alloc(sizeof(pqc.Encapsulation))
+                result.ciphertext := ciphertext
+                result.secret := secret
+            }
+        }
+        if result = null { fail("cannot encapsulate with " + publicKey.algorithm) }
+        if ctx != 0 { c1("EVP_PKEY_CTX_free", ctx) }
+        free(sizes)
+        return result
+    end
+
+    // Receiver side: the shared secret inside a ciphertext made for this key pair (null when it was tampered with
+    // so badly that it cannot be read; ML-KEM otherwise returns a different, useless secret by design).
+    fn decapsulate(key: *pqc.Key, ciphertext: *bytes.Buffer): *bytes.Buffer
+    begin
+        if key = null || ciphertext = null || ready() = 0 { return null }
+        var ctx: int := c3("EVP_PKEY_CTX_new_from_pkey", 0, key.handle, 0)
+        var size: *void := ffi.block(8)
+        var result: *bytes.Buffer := null
+        if ctx != 0 && ffi.int32(c2("EVP_PKEY_decapsulate_init", ctx, 0)) = 1 && ffi.int32(c5("EVP_PKEY_decapsulate", ctx, 0, cast.addr(size), cast.addr(ciphertext.data), ciphertext.size)) = 1 {
+            var secret: *bytes.Buffer := bytes.new()
+            bytes.reserve(secret, ffi.get64(size, 0) + 1)
+            if ffi.int32(c5("EVP_PKEY_decapsulate", ctx, cast.addr(secret.data), cast.addr(size), cast.addr(ciphertext.data), ciphertext.size)) = 1 {
+                secret.size := ffi.get64(size, 0)
+                result := secret
+            }
+        }
+        if result = null { fail("cannot decapsulate with " + key.algorithm) }
+        if ctx != 0 { c1("EVP_PKEY_CTX_free", ctx) }
+        free(size)
+        return result
+    end
+
+    // The signature of a message with a signing key (ML-DSA, SLH-DSA, Ed25519, ...).
+    fn sign(key: *pqc.Key, message: *bytes.Buffer): *bytes.Buffer
+    begin
+        if key = null || message = null || ready() = 0 { return null }
+        var md: int := ffi.call0(openssl.crypto("EVP_MD_CTX_new"))
+        var size: *void := ffi.block(8)
+        var result: *bytes.Buffer := null
+        if md != 0 && ffi.int32(ffi.call8(openssl.crypto("EVP_DigestSignInit_ex"), md, 0, 0, 0, 0, key.handle, 0, 0)) = 1 && ffi.int32(c5("EVP_DigestSign", md, 0, cast.addr(size), cast.addr(message.data), message.size)) = 1 {
+            var signature: *bytes.Buffer := bytes.new()
+            bytes.reserve(signature, ffi.get64(size, 0) + 1)
+            if ffi.int32(c5("EVP_DigestSign", md, cast.addr(signature.data), cast.addr(size), cast.addr(message.data), message.size)) = 1 {
+                signature.size := ffi.get64(size, 0)
+                result := signature
+            }
+        }
+        if result = null { fail("cannot sign with " + key.algorithm) }
+        if md != 0 { c1("EVP_MD_CTX_free", md) }
+        free(size)
+        return result
+    end
+
+    // 1 when signature is a valid signature of message by the owner of publicKey.
+    fn verify(publicKey: *pqc.Key, message: *bytes.Buffer, signature: *bytes.Buffer): int
+    begin
+        if publicKey = null || message = null || signature = null || ready() = 0 { return 0 }
+        var md: int := ffi.call0(openssl.crypto("EVP_MD_CTX_new"))
+        var valid: int := 0
+        if md != 0 && ffi.int32(ffi.call8(openssl.crypto("EVP_DigestVerifyInit_ex"), md, 0, 0, 0, 0, publicKey.handle, 0, 0)) = 1 {
+            if ffi.int32(c5("EVP_DigestVerify", md, cast.addr(signature.data), signature.size, cast.addr(message.data), message.size)) = 1 { valid := 1 }
+        }
+        openssl.clear_errors()
+        if md != 0 { c1("EVP_MD_CTX_free", md) }
+        return valid
+    end
+
+    fn release(key: *pqc.Key)
+    begin
+        if key != null && key.handle != 0 {
+            c1("EVP_PKEY_free", key.handle)
+            key.handle := 0
+        }
+    end
+
+    // 1 when this OpenSSL has the algorithm (for example to fall back from ML-KEM to X25519 on old systems).
+    fn supported(algorithm: string): int
+    begin
+        if openssl.available() = 0 { return 0 }
+        var ctx: int := c3("EVP_PKEY_CTX_new_from_name", 0, ffi.cstr(algorithm), 0)
+        openssl.clear_errors()
+        if ctx = 0 { return 0 }
+        c1("EVP_PKEY_CTX_free", ctx)
+        return 1
+    end
+end

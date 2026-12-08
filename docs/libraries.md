@@ -1,6 +1,6 @@
 # Xe library index
 
-176 importable libraries. Add one with `uses name` at the top of a source file.
+181 importable libraries. Add one with `uses name` at the top of a source file.
 
 ## Containers
 
@@ -110,6 +110,9 @@
 | `chacha20` | the ChaCha20 stream cipher (RFC 8439) over byte buffers. |
 | `securerandom` | cryptographically secure random bytes and numbers from the kernel (getrandom). |
 | `crypto` | SHA-style hashing primitives built on bitops. |
+| `crypt` | symmetric encryption, hashing, key derivation and secure random bytes from the system OpenSSL. |
+| `pqc` | post-quantum key exchange (ML-KEM-512/768/1024, X25519MLKEM768) and signatures (ML-DSA, SLH-DSA, Ed25519) from the system OpenSSL 3.5+. |
+| `openssl` | loads the system OpenSSL (libssl / libcrypto 3.x or 4.x) at run time for tls, https and pqc. |
 
 ## Compression
 
@@ -183,9 +186,9 @@
 | `atomic` | lock-free integer operations on shared memory cells (*void pointing at 8 bytes). |
 | `futex` | thin wrappers over the Linux futex system call for building blocking primitives. |
 | `mutex` | blocking futex-based mutexes (uncontended lock/unlock never enter the kernel). |
-| `condvar` | condition variables paired with mutex.xel mutexes. |
+| `condvar` | condition variables paired with mutex.xel mutexes. signal and broadcast enter the kernel only when a |
 | `waitgroup` | wait for a collection of threads or tasks to finish (like Go's sync.WaitGroup). |
-| `semaphore` | counting semaphores built on futexes. |
+| `semaphore` | counting semaphores built on futexes (release enters the kernel only when a thread is waiting). |
 | `channel` | bounded, blocking, thread-safe FIFO channels of ints (Go-style send/recv/close). |
 | `once` | run initialization exactly once across threads; also a simple spinlock. |
 | `parallel` | split integer ranges across threads and combine results (parallel for / reduce). |
@@ -202,8 +205,10 @@
 | `udp` | IPv4 datagram sockets. |
 | `dns` | resolve hostnames to IPv4 addresses via /etc/hosts and UDP DNS queries. |
 | `mime` | content types by file extension and simple sniffing. |
-| `http` | HTTP/1.1 client (GET/POST/any method, headers, chunked bodies). Plain http:// only. |
+| `http` | HTTP/1.1 client (GET/POST/any method, headers, chunked bodies). Plain http:// only; `https` adds TLS. |
 | `httpserver` | a small HTTP/1.1 server. Accept a request, inspect it, send one response. |
+| `tls` | TLS 1.2/1.3 clients and servers over tcp (system OpenSSL): checks certificates and host names, prefers the post-quantum X25519MLKEM768 key exchange. |
+| `https` | HTTP/1.1 over TLS (and plain http://), with certificate checking and post-quantum key exchange (see tls). |
 
 ## Data and testing
 

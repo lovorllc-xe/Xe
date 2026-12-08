@@ -1,0 +1,6 @@
+// expect: unexpected '$' after the initial value
+fn main(): int
+begin
+    var a: int := 3 $ 4
+    return a
+end

@@ -34,7 +34,7 @@ begin
     var noise: *void := audio.noise(rate, 50, 0.5)
     failed := failed + expect("noise", audio.get16(noise, 3) != audio.get16(noise, 4) || audio.get16(noise, 4) != audio.get16(noise, 5))
     // a WAV file round trip
-    var path: string := "/tmp/xe-audio-test.wav"
+    var path: string := "/tmp/xe-audio-test-" + str.number(syscall.invoke3(39, 0, 0, 0)) + ".wav"
     failed := failed + expect("save wav", audio.save_wav(path, tone, frames, rate, 1) = 0)
     var back: *audio.Wav := audio.load_wav(path)
     failed := failed + expect("load wav", @back != 0)
@@ -43,7 +43,7 @@ begin
         failed := failed + expect("wav data", audio.get16(back.samples, 37) = audio.get16(tone, 37) && audio.get16(back.samples, 799) = audio.get16(tone, 799))
         audio.release_wav(back)
     }
-    syscall.io.close(syscall.io.open("/tmp/xe-audio-test.wav", 0, 0))
+    syscall.invoke3(87, path, 0, 0)
     // the device: only checked when one exists; plays 30 ms of silence
     var device: *audio.Audio := audio.open(rate, 1)
     if @device != 0 {

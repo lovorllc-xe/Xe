@@ -11,6 +11,35 @@ begin
         }
     end
 
+    // The value of 4 hex digits at source[at], or -1.
+    fn hex4(source: string, at: int): int
+    begin
+        if at + 4 > str.length(source) { return -1 }
+        var value: int := 0
+        var k: int := 0
+        while k < 4 {
+            var c: int := str.char(source, at + k)
+            var d: int := -1
+            if c >= 48 && c <= 57 { d := c - 48 }
+            if c >= 97 && c <= 102 { d := c - 87 }
+            if c >= 65 && c <= 70 { d := c - 55 }
+            if d < 0 { return -1 }
+            value := value * 16 + d
+            k := k + 1
+        }
+        return value
+    end
+
+    // UTF-8 bytes of a code point (U+0000 becomes nothing: strings end at NUL).
+    fn utf8(code: int): string
+    begin
+        if code = 0 { return "" }
+        if code < 128 { return str.fromchar(code) }
+        if code < 2048 { return str.fromchar(192 | (code >> 6)) + str.fromchar(128 | (code & 63)) }
+        if code < 65536 { return str.fromchar(224 | (code >> 12)) + str.fromchar(128 | ((code >> 6) & 63)) + str.fromchar(128 | (code & 63)) }
+        return str.fromchar(240 | (code >> 18)) + str.fromchar(128 | ((code >> 12) & 63)) + str.fromchar(128 | ((code >> 6) & 63)) + str.fromchar(128 | (code & 63))
+    end
+
     fn parse_string(source: string, position: *int): string
     begin
         if *position < 0 || *position >= str.length(source) || str.char(source, *position) != 34 {
@@ -48,8 +77,28 @@ begin
                                     else {
                                         if byte = 116 { result := str.append(result, str.fromchar(9)) }
                                         else {
-                                            *position := -1
-                                            return ""
+                                            if byte = 117 {
+                                                // \uXXXX, with surrogate pairs, as UTF-8
+                                                var code: int := hex4(source, *position)
+                                                if code < 0 {
+                                                    *position := -1
+                                                    return ""
+                                                }
+                                                *position := *position + 4
+                                                if code >= 55296 && code <= 56319 && *position + 6 <= str.length(source) && str.char(source, *position) = 92 && str.char(source, *position + 1) = 117 {
+                                                    var low: int := hex4(source, *position + 2)
+                                                    if low >= 56320 && low <= 57343 {
+                                                        code := 65536 + (code - 55296) * 1024 + (low - 56320)
+                                                        *position := *position + 6
+                                                    }
+                                                }
+                                                if code >= 55296 && code <= 57343 { code := 65533 }
+                                                result := str.append(result, utf8(code))
+                                            }
+                                            else {
+                                                *position := -1
+                                                return ""
+                                            }
                                         }
                                     }
                                 }

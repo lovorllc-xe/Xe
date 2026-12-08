@@ -1,0 +1,6 @@
+// expect: unknown type 'Missing' for 'a'
+fn main(): int
+begin
+    var a: Missing
+    return 0
+end

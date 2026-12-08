@@ -1,0 +1,26 @@
+// expect: array index out of bounds
+type P: record
+begin
+    x: flt
+    y: flt
+end
+
+fn walk(p: *[4]P, n: int): flt
+begin
+    var s: flt := 0.0
+    var i: int := 0
+    while i < n {
+        s := s + (*p)[i].x
+        s := s + (*p)[i].y
+        i := i + 1
+    }
+    return s
+end
+
+fn main(): int
+begin
+    var p: *[4]P := alloc(64)
+    writeln(walk(p, 4))
+    writeln(walk(p, 6))
+    return 0
+end

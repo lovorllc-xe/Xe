@@ -1,12 +1,11 @@
 // intmap: int -> int hash map with open addressing and automatic growth.
 module intmap
 begin
-    // states: 0 empty, 1 used, 2 deleted
+    // One table of slots, three words each: state (0 empty, 1 used, 2 deleted), key, value. Keeping a slot's
+    // words together makes a lookup touch one cache line.
     type Map: record
     begin
-        keys: *int
-        values: *int
-        states: *int
+        slots: *void
         capacity: int
         size: int
         used: int
@@ -24,29 +23,39 @@ begin
         return intmap.with_capacity(16)
     end
 
+    fn table_of(capacity: int): *void
+    begin
+        var table: *void := alloc(capacity * 24)
+        runtime.mem.set(table, 0, capacity * 24)
+        return table
+    end
+
     fn with_capacity(wanted: int): *intmap.Map
     begin
         var capacity: int := 16
         while capacity < wanted * 2 { capacity := capacity * 2 }
-        var map: *intmap.Map := alloc(48)
-        map.keys := alloc(capacity * 8)
-        map.values := alloc(capacity * 8)
-        map.states := alloc(capacity * 8)
+        var map: *intmap.Map := alloc(sizeof(intmap.Map))
+        map.slots := table_of(capacity)
         map.capacity := capacity
         map.size := 0
         map.used := 0
         return map
     end
 
+    // The slot holding key, or -1.
     fn find(map: *intmap.Map, key: int): int
     begin
+        var table: *[4000000000]int := map.slots
         var mask: int := map.capacity - 1
-        var index: int := hash(key) & mask
+        var mixed: int := key * 1099511628211
+        mixed := mixed ^ (mixed >> 29)
+        var index: int := (mixed * 1609587929392839161) & mask
         var probes: int := 0
         while probes < map.capacity {
-            var state: int := *(map.states + index)
+            var at: int := index * 3
+            var state: int := (*table)[at]
             if state = 0 { return -1 }
-            if state = 1 && *(map.keys + index) = key { return index }
+            if state = 1 && (*table)[at + 1] = key { return index }
             index := (index + 1) & mask
             probes := probes + 1
         }
@@ -55,49 +64,47 @@ begin
 
     fn grow(map: *intmap.Map)
     begin
-        var oldKeys: *int := map.keys
-        var oldValues: *int := map.values
-        var oldStates: *int := map.states
+        var old: *[4000000000]int := map.slots
         var oldCapacity: int := map.capacity
         var capacity: int := oldCapacity
         if map.size * 2 >= oldCapacity { capacity := oldCapacity * 2 }
-        map.keys := alloc(capacity * 8)
-        map.values := alloc(capacity * 8)
-        map.states := alloc(capacity * 8)
+        map.slots := table_of(capacity)
         map.capacity := capacity
         map.size := 0
         map.used := 0
         var index: int := 0
         while index < oldCapacity {
-            if *(oldStates + index) = 1 { put(map, *(oldKeys + index), *(oldValues + index)) }
+            if (*old)[index * 3] = 1 { put(map, (*old)[index * 3 + 1], (*old)[index * 3 + 2]) }
             index := index + 1
         }
-        free(oldKeys)
-        free(oldValues)
-        free(oldStates)
+        free(old)
     end
 
     fn put(map: *intmap.Map, key: int, value: int)
     begin
         if (map.used + 1) * 4 >= map.capacity * 3 { grow(map) }
+        var table: *[4000000000]int := map.slots
         var mask: int := map.capacity - 1
-        var index: int := hash(key) & mask
+        var mixed: int := key * 1099511628211
+        mixed := mixed ^ (mixed >> 29)
+        var index: int := (mixed * 1609587929392839161) & mask
         var tomb: int := -1
         var searching: int := 1
         while searching = 1 {
-            var state: int := *(map.states + index)
+            var at: int := index * 3
+            var state: int := (*table)[at]
             if state = 0 {
-                if tomb >= 0 { index := tomb }
+                if tomb >= 0 { at := tomb * 3 }
                 else { map.used := map.used + 1 }
-                *(map.keys + index) := key
-                *(map.values + index) := value
-                *(map.states + index) := 1
+                (*table)[at] := 1
+                (*table)[at + 1] := key
+                (*table)[at + 2] := value
                 map.size := map.size + 1
                 searching := 0
             }
             else {
-                if state = 1 && *(map.keys + index) = key {
-                    *(map.values + index) := value
+                if state = 1 && (*table)[at + 1] = key {
+                    (*table)[at + 2] := value
                     searching := 0
                 }
                 else {
@@ -112,7 +119,8 @@ begin
     begin
         var index: int := find(map, key)
         if index < 0 { return fallback }
-        return *(map.values + index)
+        var table: *[4000000000]int := map.slots
+        return (*table)[index * 3 + 2]
     end
 
     fn has(map: *intmap.Map, key: int): int
@@ -127,15 +135,17 @@ begin
             put(map, key, amount)
             return amount
         }
-        *(map.values + index) := *(map.values + index) + amount
-        return *(map.values + index)
+        var table: *[4000000000]int := map.slots
+        (*table)[index * 3 + 2] := (*table)[index * 3 + 2] + amount
+        return (*table)[index * 3 + 2]
     end
 
     fn remove(map: *intmap.Map, key: int): int
     begin
         var index: int := find(map, key)
         if index < 0 { return 0 }
-        *(map.states + index) := 2
+        var table: *[4000000000]int := map.slots
+        (*table)[index * 3] := 2
         map.size := map.size - 1
         return 1
     end
@@ -154,31 +164,32 @@ begin
     fn occupied(map: *intmap.Map, slot: int): int
     begin
         if slot < 0 || slot >= map.capacity { return 0 }
-        return *(map.states + slot) = 1
+        var table: *[4000000000]int := map.slots
+        return (*table)[slot * 3] = 1
     end
 
     fn key_at(map: *intmap.Map, slot: int): int
     begin
-        return *(map.keys + slot)
+        var table: *[4000000000]int := map.slots
+        return (*table)[slot * 3 + 1]
     end
 
     fn value_at(map: *intmap.Map, slot: int): int
     begin
-        return *(map.values + slot)
+        var table: *[4000000000]int := map.slots
+        return (*table)[slot * 3 + 2]
     end
 
     fn clear(map: *intmap.Map)
     begin
-        runtime.mem.set(map.states, 0, map.capacity * 8)
+        runtime.mem.set(map.slots, 0, map.capacity * 24)
         map.size := 0
         map.used := 0
     end
 
     fn release(map: *intmap.Map)
     begin
-        free(map.keys)
-        free(map.values)
-        free(map.states)
+        free(map.slots)
         free(map)
     end
 end

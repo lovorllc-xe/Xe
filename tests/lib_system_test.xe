@@ -34,7 +34,7 @@ begin
     failed := failed + expect("path join", path.join("/a/b", "c.txt") = "/a/b/c.txt" && path.basename("/a/b/c.txt") = "c.txt" && path.dirname("/a/b/c.txt") = "/a/b")
     failed := failed + expect("path ext", path.extension("x/arch.tar.gz") = ".gz" && path.stem("a/b.xe") = "b" && path.with_extension("m.xe", ".s") = "m.s")
     failed := failed + expect("path normalize", path.normalize("/a/./b/../c//d/") = "/a/c/d" && path.normalize("../x/../y") = "../y" && path.relative("/a/b", "/a/c/d") = "../c/d")
-    failed := failed + expect("os", os.pid() > 1 && str.length(os.cwd()) > 0 && str.length(os.hostname()) > 0 && os.arch() = "x86_64")
+    failed := failed + expect("os", os.pid() > 1 && str.length(os.cwd()) > 0 && str.length(os.hostname()) > 0 && (os.arch() = "x86_64" || os.arch() = "aarch64"))
     var root: string := tempfile.directory("xe-test-")
     failed := failed + expect("tempdir", stat.is_dir(root) = 1)
     dir.make_all(path.join3(root, "sub", "deep"))

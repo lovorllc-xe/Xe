@@ -1,0 +1,4 @@
+// expect: 'begin' has no matching 'end'
+fn main(): int
+begin
+    return 0

@@ -1,0 +1,10 @@
+// expect: error:
+fn id<T>(x: T): T
+begin
+    return x
+end
+
+fn main(): int
+begin
+    return id(3)
+end

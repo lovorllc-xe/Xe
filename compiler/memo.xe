@@ -20,6 +20,13 @@ begin
         (*words)[0] := 1
     end
 
+    // Forget everything (a parallel build that falls back to a serial one starts again from a fresh parse).
+    fn reset()
+    begin
+        var words: *[256]int := runtime.globals()
+        (*words)[0] := 0
+    end
+
     fn hash(key: string): int
     begin
         var value: int := 1469598103934665603

@@ -1,0 +1,6 @@
+// expect: constant 'k' needs an initializer
+fn main(): int
+begin
+    const k: int
+    return 0
+end

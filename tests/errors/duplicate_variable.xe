@@ -1,0 +1,7 @@
+// expect: 'a' is already declared in this scope
+fn main(): int
+begin
+    var a: int := 1
+    var a: int := 2
+    return a
+end

@@ -1,0 +1,6 @@
+// expect: operator '<' cannot be applied to 'string' and 'string'
+fn main(): int
+begin
+    if "a" < "b" { return 1 }
+    return 0
+end

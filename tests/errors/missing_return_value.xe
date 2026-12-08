@@ -1,0 +1,10 @@
+// expect: function 'f' must return a value of type 'int'
+fn f(): int
+begin
+    return
+end
+
+fn main(): int
+begin
+    return f()
+end

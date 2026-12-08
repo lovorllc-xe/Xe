@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs Xe on Linux x86-64.
+# Installs Xe on Linux x86-64 or AArch64 (ARM64).
 #
 # The compiler is self-hosted: it is bootstrapped from the checked-in
 # assembly seed (bootstrap/xe-seed.s.gz) and then rebuilds itself twice to
@@ -25,8 +25,8 @@ lib_dir="$prefix/lib/xelang"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/xelang-install.XXXXXX")"
 trap 'rm -rf -- "$work_dir"' EXIT
 
-if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
-    printf 'Xe builds native executables for Linux x86-64 only (this machine is %s %s).\n' "$(uname -s)" "$(uname -m)" >&2
+if [[ "$(uname -s)" != Linux || ( "$(uname -m)" != x86_64 && "$(uname -m)" != aarch64 ) ]]; then
+    printf 'Xe installs on Linux x86-64 and AArch64 (this machine is %s %s).\n' "$(uname -s)" "$(uname -m)" >&2
     exit 1
 fi
 

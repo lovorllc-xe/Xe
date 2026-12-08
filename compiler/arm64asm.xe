@@ -1,0 +1,951 @@
+// arm64asm: the AArch64 instructions of the built-in assembler. compiler/x86asm.xe does everything else (items,
+// layout, data, the ELF image) and calls encode() for each instruction line when it assembles for AArch64. The input
+// is GNU syntax: what compiler/arm64.xe translates the x86-64 code into, plus the hand-written AArch64 of
+// platform/linux-arm64/shim.s and the #arm64 blocks of libraries. Every instruction is 4 bytes, so no relaxation.
+// Numeric local labels (1: ... b 1f / b 1b) are renamed to unique ones first (localLabels).
+module arm64asm
+begin
+    fn emit(a: *x86asm.Asm, value: int)
+    begin
+        x86asm.word(a.code, value, 4)
+    end
+
+    // ---- operands ----
+
+    // a register as kind * 64 + number (kinds: 1 x/xzr, 2 w/wzr, 3 sp, 4 d, 5 s, 6 v, 7 wsp); -1 when not one
+    fn register(text: string): int
+    begin
+        if text = "sp" { return 223 }
+        if text = "xzr" { return 95 }
+        if text = "wzr" { return 159 }
+        if text = "wsp" { return 479 }
+        var size: int := str.length(text)
+        if size < 2 { return -1 }
+        var c: int := str.char(text, 0)
+        var kind: int := 0
+        if c = 120 { kind := 1 }
+        if c = 119 { kind := 2 }
+        if c = 100 { kind := 4 }
+        if c = 115 { kind := 5 }
+        if c = 118 { kind := 6 }
+        if kind = 0 { return -1 }
+        var n: int := 0
+        var k: int := 1
+        while k < size && x86asm.isDigit(str.char(text, k)) = 1 {
+            n := n * 10 + str.char(text, k) - 48
+            k := k + 1
+        }
+        if k = 1 || k > 3 { return -1 }
+        // v registers carry an arrangement (v0.16b)
+        if k < size && (kind != 6 || str.char(text, k) != 46) { return -1 }
+        if n > 31 || (n = 31 && kind < 3) { return -1 }
+        return kind * 64 + n
+    end
+
+    fn kind(r: int): int
+    begin
+        return r >> 6
+    end
+
+    // 1 for the 64-bit general registers (x, xzr, sp)
+    fn wide(r: int): int
+    begin
+        return r >> 6 = 1 || r >> 6 = 3
+    end
+
+    fn condition(text: string): int
+    begin
+        if text = "cs" { return 2 }
+        if text = "cc" { return 3 }
+        if str.length(text) != 2 { return -1 }
+        var names: string := "eqnehslomiplvsvchilsgeltgtlealnv"
+        var k: int := 0
+        while k < 16 {
+            if str.char(names, 2 * k) = str.char(text, 0) && str.char(names, 2 * k + 1) = str.char(text, 1) { return k }
+            k := k + 1
+        }
+        return -1
+    end
+
+    // the operands of an instruction, split at the commas outside brackets
+    fn split(rest: string, parts: *[6]string): int
+    begin
+        var count: int := 0
+        var depth: int := 0
+        var start: int := 0
+        var position: int := 0
+        var size: int := str.length(rest)
+        while position <= size {
+            var c: int := 0
+            if position < size { c := str.char(rest, position) }
+            if c = 91 { depth := depth + 1 }
+            if c = 93 { depth := depth - 1 }
+            if position = size || (c = 44 && depth = 0) {
+                if position > start && count < 6 {
+                    (*parts)[count] := x86asm.trimmed(str.slice(rest, start, position))
+                    count := count + 1
+                }
+                start := position + 1
+            }
+            position := position + 1
+        }
+        return count
+    end
+
+    // #N, N, or an expression with symbols
+    fn immediate(a: *x86asm.Asm, text: string): int
+    begin
+        var t: string := text
+        if str.length(t) > 0 && str.char(t, 0) = 35 { t := str.slice(t, 1, str.length(t)) }
+        var n: [2]int := x86asm.number(t)
+        if n[0] = 1 { return n[1] }
+        return x86asm.expression(a, t)
+    end
+
+    // the low 12 bits of :lo12:symbol or :got_lo12:symbol; -1 when text is neither
+    fn low12(a: *x86asm.Asm, text: string): int
+    begin
+        if str.find(text, ":lo12:") = 0 { return x86asm.expression(a, str.slice(text, 6, str.length(text))) & 4095 }
+        if str.find(text, ":got_lo12:") = 0 { return x86asm.gotSlot(a, str.slice(text, 10, str.length(text))) & 4095 }
+        return -1
+    end
+
+    // "lsl #3" -> [kind (lsl 0, lsr 1, asr 2, ror 3), amount]; kind -1 when it is no shift
+    fn shift(a: *x86asm.Asm, text: string): [2]int
+    begin
+        var result: [2]int
+        result[0] := -1
+        result[1] := 0
+        var space: int := str.find(text, " ")
+        if space < 0 { return result }
+        var name: string := str.slice(text, 0, space)
+        if name = "lsl" || name = "uxtx" { result[0] := 0 }
+        if name = "lsr" { result[0] := 1 }
+        if name = "asr" { result[0] := 2 }
+        if name = "ror" { result[0] := 3 }
+        result[1] := immediate(a, x86asm.trimmed(str.slice(text, space + 1, str.length(text))))
+        return result
+    end
+
+    // ---- immediates of the logical instructions ----
+
+    // x >> count with zeros shifted in
+    fn shiftRight(x: int, count: int): int
+    begin
+        if count <= 0 { return x }
+        if count >= 64 { return 0 }
+        return (x >> count) & ((1 << (64 - count)) - 1)
+    end
+
+    fn ones(count: int): int
+    begin
+        if count >= 64 { return -1 }
+        return (1 << count) - 1
+    end
+
+    // the N:immr:imms field (13 bits) of a bitmask immediate, -1 when value is none; value is 64 bits wide (a 32-bit
+    // one comes replicated into both halves)
+    fn bitmask(value: int): int
+    begin
+        if value = 0 || value = -1 { return -1 }
+        // the smallest element the value repeats
+        var size: int := 64
+        while size > 2 {
+            var half: int := size / 2
+            if (value & ones(half)) != (shiftRight(value, half) & ones(half)) { break }
+            size := half
+        }
+        var element: int := value & ones(size)
+        var count: int := 0
+        var k: int := 0
+        while k < size {
+            if (shiftRight(element, k) & 1) = 1 { count := count + 1 }
+            k := k + 1
+        }
+        // element = the run of count ones rotated right by r
+        var run: int := ones(count)
+        var r: int := 0
+        while r < size {
+            var rotated: int := run
+            if r > 0 { rotated := (shiftRight(run, r) | (run << (size - r))) & ones(size) }
+            if rotated = element {
+                var n: int := 0
+                if size = 64 { n := 1 }
+                var imms: int := (((0 - size) << 1) & 63) | (count - 1)
+                return (n << 12) | (r << 6) | imms
+            }
+            r := r + 1
+        }
+        return -1
+    end
+
+    // ---- the instruction groups ----
+
+    // add/sub (op 0/1), setting flags when s = 1: d := n op m, where m is #N, :lo12:symbol or a register (shift:
+    // "lsl #N" or "")
+    fn addSub(a: *x86asm.Asm, op: int, s: int, d: int, n: int, m: string, shiftText: string)
+    begin
+        var sf: int := wide(d)
+        if d >> 6 = 4 || n < 0 || d < 0 {
+            x86asm.fail(a, "bad operands")
+            return
+        }
+        var r: int := register(m)
+        if r < 0 {
+            var operation: int := op
+            var value: int := low12(a, m)
+            if value < 0 {
+                value := immediate(a, m)
+                if value < 0 {
+                    value := 0 - value
+                    operation := 1 - op
+                }
+            }
+            var high: int := 0
+            if value > 4095 && (value & 4095) = 0 {
+                high := 1
+                value := value >> 12
+            }
+            if value > 4095 {
+                x86asm.fail(a, "immediate out of range")
+                return
+            }
+            emit(a, (sf << 31) | (operation << 30) | (s << 29) | 0x11000000 | (high << 22) | (value << 10) | ((n & 31) << 5) | (d & 31))
+            return
+        }
+        var amount: [2]int
+        amount[0] := 0
+        amount[1] := 0
+        if str.length(shiftText) > 0 { amount := shift(a, shiftText) }
+        if d >> 6 = 3 || n >> 6 = 3 {
+            // with sp: the extended-register form (uxtx)
+            emit(a, (sf << 31) | (op << 30) | (s << 29) | 0x0B200000 | ((r & 31) << 16) | (3 << 13) | (amount[1] << 10) | ((n & 31) << 5) | (d & 31))
+            return
+        }
+        emit(a, (sf << 31) | (op << 30) | (s << 29) | 0x0B000000 | (amount[0] << 22) | ((r & 31) << 16) | (amount[1] << 10) | ((n & 31) << 5) | (d & 31))
+    end
+
+    // and 0, orr 1, eor 2, ands 3 (invert: bic/orn/mvn); m an immediate or a register with an optional shift
+    fn logical(a: *x86asm.Asm, opc: int, invert: int, d: int, n: int, m: string, shiftText: string)
+    begin
+        var sf: int := wide(d)
+        var r: int := register(m)
+        if r < 0 {
+            var value: int := immediate(a, m)
+            if invert = 1 { value := -1 - value }
+            if sf = 0 {
+                value := value & 0xFFFFFFFF
+                value := value | (value << 32)
+            }
+            var field: int := bitmask(value)
+            if field < 0 {
+                x86asm.fail(a, "immediate cannot be encoded")
+                return
+            }
+            emit(a, (sf << 31) | (opc << 29) | 0x12000000 | (field << 10) | ((n & 31) << 5) | (d & 31))
+            return
+        }
+        var amount: [2]int
+        amount[0] := 0
+        amount[1] := 0
+        if str.length(shiftText) > 0 { amount := shift(a, shiftText) }
+        emit(a, (sf << 31) | (opc << 29) | 0x0A000000 | (amount[0] << 22) | (invert << 21) | ((r & 31) << 16) | (amount[1] << 10) | ((n & 31) << 5) | (d & 31))
+    end
+
+    // mov d, #value: movz, movn or orr with a bitmask, as GNU as picks
+    fn moveImmediate(a: *x86asm.Asm, d: int, number: int)
+    begin
+        var sf: int := wide(d)
+        var value: int := number
+        var parts: int := 4
+        var width: int := -1
+        if sf = 0 {
+            value := value & 0xFFFFFFFF
+            parts := 2
+            width := 0xFFFFFFFF
+        }
+        var inverted: int := (-1 - value) & width
+        var hw: int := 0
+        while hw < parts {
+            if (value & (-1 - (0xFFFF << (16 * hw)))) = 0 {
+                emit(a, (sf << 31) | 0x52800000 | (hw << 21) | ((shiftRight(value, 16 * hw) & 0xFFFF) << 5) | (d & 31))
+                return
+            }
+            hw := hw + 1
+        }
+        hw := 0
+        while hw < parts {
+            if (inverted & (-1 - (0xFFFF << (16 * hw)))) = 0 {
+                emit(a, (sf << 31) | 0x12800000 | (hw << 21) | ((shiftRight(inverted, 16 * hw) & 0xFFFF) << 5) | (d & 31))
+                return
+            }
+            hw := hw + 1
+        }
+        var pattern: int := value
+        if sf = 0 { pattern := value | (value << 32) }
+        var field: int := bitmask(pattern)
+        if field < 0 {
+            x86asm.fail(a, "immediate cannot be moved in one instruction")
+            return
+        }
+        emit(a, (sf << 31) | 0x320003E0 | (field << 10) | (d & 31))
+    end
+
+    // ubfm (opc 2) / sbfm (0) / bfm (1) d, n, #immr, #imms
+    fn bitfield(a: *x86asm.Asm, opc: int, d: int, n: int, immr: int, imms: int)
+    begin
+        var sf: int := wide(d)
+        emit(a, (sf << 31) | (opc << 29) | 0x13000000 | (sf << 22) | ((immr & 63) << 16) | ((imms & 63) << 10) | ((n & 31) << 5) | (d & 31))
+    end
+
+    // the signed distance in instructions to a branch target, checked against bits of room
+    fn distance(a: *x86asm.Asm, target: string, bits: int): int
+    begin
+        var offset: int := x86asm.expression(a, target) - a.address
+        if a.pass = 2 {
+            if (offset & 3) != 0 { x86asm.fail(a, "misaligned branch target") }
+            var limit: int := 1 << (bits + 1)
+            if offset < 0 - limit || offset >= limit { x86asm.fail(a, "branch target out of range") }
+        }
+        return (offset >> 2) & ones(bits)
+    end
+
+    // ---- loads and stores ----
+
+    // [base], [base, #offset], [base, #offset]!, [base, index], [base, index, lsl #s], [base, :lo12:symbol]:
+    // [base, index (-1 for none), offset, pre-index, shift, ok]
+    fn address(a: *x86asm.Asm, text: string): [6]int
+    begin
+        var result: [6]int
+        result[0] := -1
+        result[1] := -1
+        result[2] := 0
+        result[3] := 0
+        result[4] := 0
+        result[5] := 0
+        var size: int := str.length(text)
+        if size < 3 || str.char(text, 0) != 91 { return result }
+        var close: int := size - 1
+        if str.char(text, close) = 33 {
+            result[3] := 1
+            close := close - 1
+        }
+        if str.char(text, close) != 93 { return result }
+        var parts: [6]string
+        var count: int := split(str.slice(text, 1, close), &parts)
+        if count = 0 { return result }
+        result[0] := register(parts[0])
+        if count > 1 {
+            var r: int := register(parts[1])
+            if r >= 0 {
+                result[1] := r
+                if count > 2 {
+                    var s: [2]int := shift(a, parts[2])
+                    result[4] := s[1]
+                }
+            }
+            else {
+                var low: int := low12(a, parts[1])
+                if low >= 0 { result[2] := low } else { result[2] := immediate(a, parts[1]) }
+            }
+        }
+        result[5] := 1
+        return result
+    end
+
+    // ldr/str and the byte, half and signed forms: size (0..3 = 1..8 bytes), vector (FP register), opc (0 store,
+    // 1 load, 2 load signed into 64 bits), unscaled (the ldur/stur names)
+    fn loadStore(a: *x86asm.Asm, size: int, vector: int, opc: int, unscaled: int, t: int, text: string, post: string)
+    begin
+        var m: [6]int := address(a, text)
+        if m[5] = 0 || m[0] < 0 || t < 0 {
+            x86asm.fail(a, "bad memory operand")
+            return
+        }
+        var base: int := (size << 30) | (vector << 26) | (opc << 22) | ((m[0] & 31) << 5) | (t & 31)
+        var offset: int := m[2]
+        if str.length(post) > 0 || m[3] = 1 {
+            // post-index ([base], #offset) or pre-index ([base, #offset]!)
+            var mode: int := 0xC00
+            if str.length(post) > 0 {
+                mode := 0x400
+                offset := immediate(a, post)
+            }
+            if offset < -256 || offset > 255 { x86asm.fail(a, "offset out of range") }
+            emit(a, base | 0x38000000 | ((offset & 511) << 12) | mode)
+            return
+        }
+        if m[1] >= 0 {
+            var s: int := 0
+            if m[4] != 0 { s := 1 }
+            emit(a, base | 0x38206800 | ((m[1] & 31) << 16) | (s << 12))
+            return
+        }
+        var scale: int := 1 << size
+        if unscaled = 0 && offset >= 0 && (offset & (scale - 1)) = 0 && offset / scale < 4096 {
+            emit(a, base | 0x39000000 | ((offset / scale) << 10))
+            return
+        }
+        if offset < -256 || offset > 255 { x86asm.fail(a, "offset out of range") }
+        emit(a, base | 0x38000000 | ((offset & 511) << 12))
+    end
+
+    // ldp/stp: load 0/1; the registers' size gives the scale
+    fn pair(a: *x86asm.Asm, load: int, t: int, t2: int, text: string, post: string)
+    begin
+        var m: [6]int := address(a, text)
+        if m[5] = 0 || m[0] < 0 || t < 0 || t2 < 0 {
+            x86asm.fail(a, "bad memory operand")
+            return
+        }
+        var opc: int := 0
+        var vector: int := 0
+        var scale: int := 4
+        if t >> 6 = 1 {
+            opc := 2
+            scale := 8
+        }
+        if t >> 6 = 4 {
+            opc := 1
+            vector := 1
+            scale := 8
+        }
+        // signed offset 2, pre-index 3, post-index 1
+        var mode: int := 2
+        var offset: int := m[2]
+        if m[3] = 1 { mode := 3 }
+        if str.length(post) > 0 {
+            mode := 1
+            offset := immediate(a, post)
+        }
+        if (offset % scale) != 0 || offset / scale < -64 || offset / scale > 63 { x86asm.fail(a, "offset out of range") }
+        emit(a, (opc << 30) | 0x28000000 | (vector << 26) | (mode << 23) | (load << 22) | (((offset / scale) & 127) << 15) | ((t2 & 31) << 10) | ((m[0] & 31) << 5) | (t & 31))
+    end
+
+    // ---- floating point ----
+
+    // fadd/fsub/fmul/fdiv d, n, m (opcode bits 15..12); double (type 1) or single (0)
+    fn floatArithmetic(a: *x86asm.Asm, opcode: int, d: int, n: int, m: int)
+    begin
+        var double: int := 0
+        if d >> 6 = 4 { double := 1 }
+        emit(a, 0x1E200800 | (double << 22) | ((m & 31) << 16) | (opcode << 12) | ((n & 31) << 5) | (d & 31))
+    end
+
+    // ---- encode ----
+
+    fn encode(a: *x86asm.Asm, text: string)
+    begin
+        a.code.size := 0
+        var space: int := str.find(text, " ")
+        var name: string := text
+        var rest: string := ""
+        if space >= 0 {
+            name := str.slice(text, 0, space)
+            rest := x86asm.trimmed(str.slice(text, space + 1, str.length(text)))
+        }
+        var parts: [6]string
+        var count: int := split(rest, &parts)
+        var k: int := count
+        while k < 6 {
+            parts[k] := ""
+            k := k + 1
+        }
+        var r0: int := register(parts[0])
+        var r1: int := register(parts[1])
+        var r2: int := register(parts[2])
+        var sf: int := wide(r0)
+        // arithmetic
+        if name = "add" || name = "sub" || name = "adds" || name = "subs" {
+            var op: int := 0
+            if name = "sub" || name = "subs" { op := 1 }
+            var s: int := 0
+            if name = "adds" || name = "subs" { s := 1 }
+            addSub(a, op, s, r0, r1, parts[2], parts[3])
+            return
+        }
+        if name = "cmp" || name = "cmn" {
+            var zero: int := 95
+            if r0 >> 6 = 2 { zero := 159 }
+            var op: int := 1
+            if name = "cmn" { op := 0 }
+            addSub(a, op, 1, zero, r0, parts[1], parts[2])
+            return
+        }
+        if name = "neg" || name = "negs" {
+            var s: int := 0
+            if name = "negs" { s := 1 }
+            addSub(a, 1, s, r0, r0 | 31, parts[1], parts[2])
+            return
+        }
+        if name = "mov" {
+            if r0 >> 6 = 6 && r1 >> 6 = 6 {
+                // mov vd.16b, vn.16b = orr vd, vn, vn
+                emit(a, 0x4EA01C00 | ((r1 & 31) << 16) | ((r1 & 31) << 5) | (r0 & 31))
+                return
+            }
+            if r0 >> 6 = 3 || r1 >> 6 = 3 {
+                emit(a, (sf << 31) | 0x11000000 | ((r1 & 31) << 5) | (r0 & 31))
+                return
+            }
+            if r1 < 0 {
+                moveImmediate(a, r0, immediate(a, parts[1]))
+                return
+            }
+            emit(a, (sf << 31) | 0x2A0003E0 | ((r1 & 31) << 16) | (r0 & 31))
+            return
+        }
+        if name = "movz" || name = "movk" || name = "movn" {
+            var opc: int := 2
+            if name = "movk" { opc := 3 }
+            if name = "movn" { opc := 0 }
+            var hw: int := 0
+            if count > 2 {
+                var s: [2]int := shift(a, parts[2])
+                hw := s[1] / 16
+            }
+            emit(a, (sf << 31) | (opc << 29) | 0x12800000 | (hw << 21) | ((immediate(a, parts[1]) & 0xFFFF) << 5) | (r0 & 31))
+            return
+        }
+        if name = "and" || name = "orr" || name = "eor" || name = "ands" || name = "bic" {
+            if name = "eor" && r0 >> 6 = 6 {
+                var q: int := 0
+                if str.find(parts[0], ".16b") > 0 { q := 1 }
+                emit(a, 0x2E201C00 | (q << 30) | ((r2 & 31) << 16) | ((r1 & 31) << 5) | (r0 & 31))
+                return
+            }
+            var opc: int := 0
+            if name = "orr" { opc := 1 }
+            if name = "eor" { opc := 2 }
+            if name = "ands" { opc := 3 }
+            var invert: int := 0
+            if name = "bic" { invert := 1 }
+            logical(a, opc, invert, r0, r1, parts[2], parts[3])
+            return
+        }
+        if name = "tst" {
+            var zero: int := 95
+            if r0 >> 6 = 2 { zero := 159 }
+            logical(a, 3, 0, zero, r0, parts[1], parts[2])
+            return
+        }
+        if name = "mvn" {
+            logical(a, 1, 1, r0, r0 | 31, parts[1], parts[2])
+            return
+        }
+        if name = "lsl" || name = "lsr" || name = "asr" {
+            var bits: int := 32
+            if sf = 1 { bits := 64 }
+            if r2 >= 0 {
+                var op: int := 0
+                if name = "lsr" { op := 1 }
+                if name = "asr" { op := 2 }
+                emit(a, (sf << 31) | 0x1AC02000 | ((r2 & 31) << 16) | (op << 10) | ((r1 & 31) << 5) | (r0 & 31))
+                return
+            }
+            var amount: int := immediate(a, parts[2])
+            if name = "lsl" { bitfield(a, 2, r0, r1, (bits - amount) % bits, bits - 1 - amount) }
+            if name = "lsr" { bitfield(a, 2, r0, r1, amount, bits - 1) }
+            if name = "asr" { bitfield(a, 0, r0, r1, amount, bits - 1) }
+            return
+        }
+        if name = "ubfx" || name = "sbfx" {
+            var opc: int := 2
+            if name = "sbfx" { opc := 0 }
+            var lsb: int := immediate(a, parts[2])
+            bitfield(a, opc, r0, r1, lsb, lsb + immediate(a, parts[3]) - 1)
+            return
+        }
+        if name = "bfi" || name = "ubfiz" {
+            var opc: int := 1
+            if name = "ubfiz" { opc := 2 }
+            var bits: int := 32
+            if sf = 1 { bits := 64 }
+            var lsb: int := immediate(a, parts[2])
+            bitfield(a, opc, r0, r1, (bits - lsb) % bits, immediate(a, parts[3]) - 1)
+            return
+        }
+        if name = "uxtb" {
+            bitfield(a, 2, r0, r1, 0, 7)
+            return
+        }
+        if name = "uxth" {
+            bitfield(a, 2, r0, r1, 0, 15)
+            return
+        }
+        if name = "sxtw" {
+            bitfield(a, 0, r0, r1, 0, 31)
+            return
+        }
+        if name = "sxtb" {
+            bitfield(a, 0, r0, r1, 0, 7)
+            return
+        }
+        if name = "sxth" {
+            bitfield(a, 0, r0, r1, 0, 15)
+            return
+        }
+        if name = "mul" || name = "madd" || name = "msub" {
+            var ra: int := 31
+            if count > 3 { ra := register(parts[3]) & 31 }
+            var o0: int := 0
+            if name = "msub" { o0 := 1 }
+            emit(a, (sf << 31) | 0x1B000000 | ((r2 & 31) << 16) | (o0 << 15) | (ra << 10) | ((r1 & 31) << 5) | (r0 & 31))
+            return
+        }
+        if name = "smulh" || name = "umulh" {
+            var u: int := 0
+            if name = "umulh" { u := 1 }
+            emit(a, 0x9B407C00 | (u << 23) | ((r2 & 31) << 16) | ((r1 & 31) << 5) | (r0 & 31))
+            return
+        }
+        if name = "sdiv" || name = "udiv" {
+            var o1: int := 0
+            if name = "sdiv" { o1 := 1 }
+            emit(a, (sf << 31) | 0x1AC00800 | ((r2 & 31) << 16) | (o1 << 10) | ((r1 & 31) << 5) | (r0 & 31))
+            return
+        }
+        if name = "csel" || name = "csinc" || name = "csinv" || name = "csneg" {
+            var op: int := 0
+            var o2: int := 0
+            if name = "csinv" || name = "csneg" { op := 1 }
+            if name = "csinc" || name = "csneg" { o2 := 1 }
+            emit(a, (sf << 31) | (op << 30) | 0x1A800000 | ((r2 & 31) << 16) | (condition(parts[3]) << 12) | (o2 << 10) | ((r1 & 31) << 5) | (r0 & 31))
+            return
+        }
+        if name = "cset" || name = "csetm" {
+            var op: int := 0
+            var o2: int := 1
+            if name = "csetm" {
+                op := 1
+                o2 := 0
+            }
+            var c: int := condition(parts[1])
+            if c < 0 { x86asm.fail(a, "bad condition") }
+            emit(a, (sf << 31) | (op << 30) | 0x1A9F03E0 | ((c ^ 1) << 12) | (o2 << 10) | (r0 & 31))
+            return
+        }
+        if name = "clz" || name = "rbit" || name = "rev" {
+            var opcode: int := 4
+            if name = "rbit" { opcode := 0 }
+            if name = "rev" { opcode := 2 + sf }
+            emit(a, (sf << 31) | 0x5AC00000 | (opcode << 10) | ((r1 & 31) << 5) | (r0 & 31))
+            return
+        }
+        // branches
+        if name = "b" || name = "bl" {
+            var link: int := 0
+            if name = "bl" { link := 1 }
+            emit(a, (link << 31) | 0x14000000 | distance(a, parts[0], 26))
+            return
+        }
+        if str.find(name, "b.") = 0 {
+            var c: int := condition(str.slice(name, 2, str.length(name)))
+            if c < 0 { x86asm.fail(a, "bad condition") }
+            emit(a, 0x54000000 | (distance(a, parts[0], 19) << 5) | c)
+            return
+        }
+        if name = "cbz" || name = "cbnz" {
+            var nonzero: int := 0
+            if name = "cbnz" { nonzero := 1 }
+            emit(a, (sf << 31) | 0x34000000 | (nonzero << 24) | (distance(a, parts[1], 19) << 5) | (r0 & 31))
+            return
+        }
+        if name = "tbz" || name = "tbnz" {
+            var nonzero: int := 0
+            if name = "tbnz" { nonzero := 1 }
+            var bit: int := immediate(a, parts[1])
+            emit(a, ((bit >> 5) << 31) | 0x36000000 | (nonzero << 24) | ((bit & 31) << 19) | (distance(a, parts[2], 14) << 5) | (r0 & 31))
+            return
+        }
+        if name = "br" || name = "blr" || name = "ret" {
+            var opc: int := 0
+            if name = "blr" { opc := 1 }
+            if name = "ret" { opc := 2 }
+            var n: int := 30
+            if count > 0 { n := r0 & 31 }
+            emit(a, 0xD61F0000 | (opc << 21) | (n << 5))
+            return
+        }
+        if name = "adr" {
+            var offset: int := x86asm.expression(a, parts[1]) - a.address
+            if a.pass = 2 && (offset < -1048576 || offset > 1048575) { x86asm.fail(a, "adr target out of range") }
+            emit(a, 0x10000000 | ((offset & 3) << 29) | (((offset >> 2) & 0x7FFFF) << 5) | (r0 & 31))
+            return
+        }
+        if name = "adrp" {
+            var target: int := 0
+            if str.find(parts[1], ":got:") = 0 { target := x86asm.gotSlot(a, str.slice(parts[1], 5, str.length(parts[1]))) }
+            else { target := x86asm.expression(a, parts[1]) }
+            var pages: int := (target >> 12) - (a.address >> 12)
+            emit(a, 0x90000000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7FFFF) << 5) | (r0 & 31))
+            return
+        }
+        // loads and stores
+        if name = "ldr" || name = "str" || name = "ldur" || name = "stur" {
+            var load: int := 0
+            if name = "ldr" || name = "ldur" { load := 1 }
+            var unscaled: int := 0
+            if name = "ldur" || name = "stur" { unscaled := 1 }
+            var size: int := 3
+            var vector: int := 0
+            if r0 >> 6 = 2 || r0 >> 6 = 5 { size := 2 }
+            if r0 >> 6 = 4 || r0 >> 6 = 5 { vector := 1 }
+            loadStore(a, size, vector, load, unscaled, r0, parts[1], parts[2])
+            return
+        }
+        if name = "ldrb" || name = "strb" || name = "ldurb" || name = "sturb" || name = "ldrh" || name = "strh" || name = "ldurh" || name = "sturh" {
+            var load: int := 0
+            if str.char(name, 0) = 108 { load := 1 }
+            var size: int := 0
+            if str.char(name, str.length(name) - 1) = 104 { size := 1 }
+            var unscaled: int := 0
+            if str.char(name, 3) = 117 || str.char(name, 2) = 117 { unscaled := 1 }
+            loadStore(a, size, 0, load, unscaled, r0, parts[1], parts[2])
+            return
+        }
+        if name = "ldrsw" || name = "ldursw" {
+            var unscaled: int := 0
+            if name = "ldursw" { unscaled := 1 }
+            loadStore(a, 2, 0, 2, unscaled, r0, parts[1], parts[2])
+            return
+        }
+        if name = "ldp" || name = "stp" {
+            var load: int := 0
+            if name = "ldp" { load := 1 }
+            pair(a, load, r0, r1, parts[2], parts[3])
+            return
+        }
+        if name = "ldaxr" || name = "ldxr" || name = "ldar" {
+            var size: int := 2 + sf
+            var m: [6]int := address(a, parts[1])
+            var form: int := 0x085FFC00
+            if name = "ldxr" { form := 0x085F7C00 }
+            if name = "ldar" { form := 0x08DFFC00 }
+            emit(a, (size << 30) | form | ((m[0] & 31) << 5) | (r0 & 31))
+            return
+        }
+        if name = "stlxr" || name = "stxr" {
+            var size: int := 2 + wide(r1)
+            var m: [6]int := address(a, parts[2])
+            var form: int := 0x0800FC00
+            if name = "stxr" { form := 0x08007C00 }
+            emit(a, (size << 30) | form | ((r0 & 31) << 16) | ((m[0] & 31) << 5) | (r1 & 31))
+            return
+        }
+        if name = "stlr" {
+            var m: [6]int := address(a, parts[1])
+            emit(a, ((2 + sf) << 30) | 0x089FFC00 | ((m[0] & 31) << 5) | (r0 & 31))
+            return
+        }
+        // floating point
+        if name = "fadd" || name = "fsub" || name = "fmul" || name = "fdiv" {
+            var opcode: int := 2
+            if name = "fsub" { opcode := 3 }
+            if name = "fmul" { opcode := 0 }
+            if name = "fdiv" { opcode := 1 }
+            floatArithmetic(a, opcode, r0, r1, r2)
+            return
+        }
+        if name = "fsqrt" || name = "fneg" || name = "fabs" {
+            var opcode: int := 0x1E21C000
+            if name = "fneg" { opcode := 0x1E214000 }
+            if name = "fabs" { opcode := 0x1E20C000 }
+            var double: int := 0
+            if r0 >> 6 = 4 { double := 1 }
+            emit(a, opcode | (double << 22) | ((r1 & 31) << 5) | (r0 & 31))
+            return
+        }
+        if name = "fcmp" {
+            var double: int := 0
+            if r0 >> 6 = 4 { double := 1 }
+            if r1 < 0 {
+                emit(a, 0x1E202008 | (double << 22) | ((r0 & 31) << 5))
+                return
+            }
+            emit(a, 0x1E202000 | (double << 22) | ((r1 & 31) << 16) | ((r0 & 31) << 5))
+            return
+        }
+        if name = "fmov" {
+            var from: int := r1 >> 6
+            var to: int := r0 >> 6
+            // general <-> FP: sf, type, rmode 0, opcode 7 (to FP) or 6 (from FP)
+            if to = 4 && from = 1 {
+                emit(a, 0x9E670000 | ((r1 & 31) << 5) | (r0 & 31))
+                return
+            }
+            if to = 1 && from = 4 {
+                emit(a, 0x9E660000 | ((r1 & 31) << 5) | (r0 & 31))
+                return
+            }
+            if to = 5 && from = 2 {
+                emit(a, 0x1E270000 | ((r1 & 31) << 5) | (r0 & 31))
+                return
+            }
+            if to = 2 && from = 5 {
+                emit(a, 0x1E260000 | ((r1 & 31) << 5) | (r0 & 31))
+                return
+            }
+            if to = 4 && from = 4 {
+                emit(a, 0x1E604000 | ((r1 & 31) << 5) | (r0 & 31))
+                return
+            }
+            if to = 5 && from = 5 {
+                emit(a, 0x1E204000 | ((r1 & 31) << 5) | (r0 & 31))
+                return
+            }
+            x86asm.fail(a, "unsupported fmov")
+            return
+        }
+        if name = "scvtf" || name = "ucvtf" {
+            // integer (sf from the source) to double/single
+            var double: int := 0
+            if r0 >> 6 = 4 { double := 1 }
+            var u: int := 0
+            if name = "ucvtf" { u := 1 }
+            emit(a, (wide(r1) << 31) | 0x1E220000 | (double << 22) | (u << 16) | ((r1 & 31) << 5) | (r0 & 31))
+            return
+        }
+        if name = "fcvtzs" || name = "fcvtns" || name = "fcvtms" || name = "fcvtps" || name = "fcvtzu" {
+            var double: int := 0
+            if r1 >> 6 = 4 { double := 1 }
+            var mode: int := 0x1E380000
+            if name = "fcvtns" { mode := 0x1E200000 }
+            if name = "fcvtms" { mode := 0x1E300000 }
+            if name = "fcvtps" { mode := 0x1E280000 }
+            if name = "fcvtzu" { mode := 0x1E390000 }
+            emit(a, (sf << 31) | mode | (double << 22) | ((r1 & 31) << 5) | (r0 & 31))
+            return
+        }
+        if name = "fcvt" {
+            // s <- d (type 1, opc 0) or d <- s (type 0, opc 1)
+            if r0 >> 6 = 5 { emit(a, 0x1E624000 | ((r1 & 31) << 5) | (r0 & 31)) }
+            else { emit(a, 0x1E22C000 | ((r1 & 31) << 5) | (r0 & 31)) }
+            return
+        }
+        // system
+        if name = "svc" {
+            emit(a, 0xD4000001 | ((immediate(a, parts[0]) & 0xFFFF) << 5))
+            return
+        }
+        if name = "brk" {
+            emit(a, 0xD4200000 | ((immediate(a, parts[0]) & 0xFFFF) << 5))
+            return
+        }
+        if name = "udf" {
+            emit(a, immediate(a, parts[0]) & 0xFFFF)
+            return
+        }
+        if name = "nop" {
+            emit(a, 0xD503201F)
+            return
+        }
+        if name = "yield" {
+            emit(a, 0xD503203F)
+            return
+        }
+        if name = "dmb" || name = "dsb" {
+            var option: int := 15
+            if parts[0] = "ish" { option := 11 }
+            if parts[0] = "ishld" { option := 9 }
+            if parts[0] = "ishst" { option := 10 }
+            var form: int := 0xD50330BF
+            if name = "dsb" { form := 0xD503309F }
+            emit(a, form | (option << 8))
+            return
+        }
+        if name = "isb" {
+            emit(a, 0xD5033FDF)
+            return
+        }
+        if name = "mrs" || name = "msr" {
+            var system: string := parts[1]
+            var t: int := r0
+            if name = "msr" {
+                system := parts[0]
+                t := r1
+            }
+            // the op0:op1:CRn:CRm:op2 fields of the registers used
+            var field: int := -1
+            if system = "nzcv" { field := 0x1B4200 }
+            if system = "fpcr" { field := 0x1B4400 }
+            if system = "fpsr" { field := 0x1B4420 }
+            if system = "tpidr_el0" { field := 0x1BD040 }
+            if system = "cntvct_el0" { field := 0x1BE040 }
+            if system = "cntfrq_el0" { field := 0x1BE000 }
+            if field < 0 || t < 0 {
+                x86asm.fail(a, "unknown system register")
+                return
+            }
+            var read: int := 0
+            if name = "mrs" { read := 1 }
+            emit(a, 0xD5000000 | (read << 21) | (field << 0) | (t & 31))
+            return
+        }
+        x86asm.fail(a, "unknown instruction")
+    end
+
+    // ---- numeric local labels ----
+
+    // The text with numeric labels ("1:") and their references ("1f", "1b") renamed to unique ".L@<n>.<k>" names.
+    fn localLabels(source: string): string
+    begin
+        if str.find(source, "1:") < 0 && str.find(source, "2:") < 0 && str.find(source, "3:") < 0 { return source }
+        var counters: *[100]int := alloc(800)
+        runtime.mem.set(counters, 0, 800)
+        var out: string := str.builder("")
+        var copied: int := 0
+        var size: int := str.length(source)
+        var position: int := 0
+        while position < size {
+            var finish: int := position
+            while finish < size && str.char(source, finish) != 10 { finish := finish + 1 }
+            var start: int := position
+            while start < finish && x86asm.isSpace(str.char(source, start)) = 1 { start := start + 1 }
+            if start < finish && str.char(source, start) != 46 && str.char(source, start) != 47 && str.char(source, start) != 35 {
+                // a definition: digits then ':'
+                var k: int := start
+                var n: int := 0
+                while k < finish && x86asm.isDigit(str.char(source, k)) = 1 {
+                    n := n * 10 + str.char(source, k) - 48
+                    k := k + 1
+                }
+                if k > start && k < finish && str.char(source, k) = 58 && n < 100 {
+                    out := str.append(out, str.slice(source, copied, start))
+                    out := str.append(out, ".L@" + str.number(n) + "." + str.number((*counters)[n]))
+                    (*counters)[n] := (*counters)[n] + 1
+                    copied := k
+                }
+                else {
+                    // references: a token of digits and f/b after a space or comma
+                    k := start
+                    while k < finish {
+                        var c: int := str.char(source, k)
+                        if (c = 32 || c = 44 || c = 9) && k + 2 < finish + 1 {
+                            var d: int := k + 1
+                            var m: int := 0
+                            while d < finish && x86asm.isDigit(str.char(source, d)) = 1 {
+                                m := m * 10 + str.char(source, d) - 48
+                                d := d + 1
+                            }
+                            if d > k + 1 && d < finish && m < 100 && (str.char(source, d) = 102 || str.char(source, d) = 98) && (d + 1 = finish || str.char(source, d + 1) = 44 || x86asm.isSpace(str.char(source, d + 1)) = 1) {
+                                var which: int := (*counters)[m]
+                                if str.char(source, d) = 98 { which := which - 1 }
+                                out := str.append(out, str.slice(source, copied, k + 1))
+                                out := str.append(out, ".L@" + str.number(m) + "." + str.number(which))
+                                copied := d + 1
+                                k := d
+                            }
+                        }
+                        k := k + 1
+                    }
+                }
+            }
+            position := finish + 1
+        }
+        free(counters)
+        if copied = 0 { return source }
+        if copied < size { out := str.append(out, str.slice(source, copied, size)) }
+        return out
+    end
+end

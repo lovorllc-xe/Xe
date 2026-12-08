@@ -3,6 +3,8 @@
 import os, re
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 manual = {
+    "pqc": "post-quantum key exchange (ML-KEM-512/768/1024, X25519MLKEM768) and signatures (ML-DSA, SLH-DSA, Ed25519) from the system OpenSSL 3.5+.",
+    "tls": "TLS 1.2/1.3 clients and servers over tcp (system OpenSSL): checks certificates and host names, prefers the post-quantum X25519MLKEM768 key exchange.",
     "algorithms": "sorting and searching helpers over int vectors.",
     "bitops": "bit counting, rotation, masks and shifts.",
     "cli": "small helpers for command-line programs.",
@@ -30,12 +32,12 @@ groups = [
  ("Containers", "intlist fltlist strlist ptrlist intmap strmap strintmap intset strset deque heap bitset ringbuffer linkedlist stack queue lru trie unionfind avl bloom collections"),
  ("Math, numerics and algorithms", "math math_ext mathx numeric random stats sort search algorithms bigint rational complex geometry matrix linalg interp hashing fft polynomial decimal units intervals bitops graph grid geohash"),
  ("Text and formats", "strings strconv string_utils bytes utf8 fmt glob textwrap casing textdist table csv ini dotenv html url template scanner regex markdown toml diff expr ngram roman"),
- ("Encoding, hashing and crypto", "base64 base32 ascii85 hex varint uuid semver color sha256 sha1 md5 hmac checksum chacha20 securerandom crypto"),
+ ("Encoding, hashing and crypto", "base64 base32 ascii85 hex varint uuid semver color sha256 sha1 md5 hmac checksum chacha20 securerandom crypto crypt pqc openssl"),
  ("Compression", "compression lzss huffman inflate rle tar"),
  ("Files and operating system", "fs path os stat dir clock time datetime duration calendar cron cstr subprocess process tempfile signals tty sysinfo mmapfile argparse cli terminal slog log progress style sys syscall inotify epoll kvstore"),
  ("Graphics, GUI and games", "canvas image png jpeg window x11 gui gfx3d game vkscene vulkan ffi"),
  ("Concurrency", "threading atomic futex mutex condvar waitgroup semaphore channel once parallel ratelimit retry"),
- ("Networking", "net ip tcp udp dns mime http httpserver"),
+ ("Networking", "net ip tcp udp dns mime http httpserver tls https"),
  ("Data and testing", "json jsonx serde fsm arena heapstats bench assert test"),
 ]
 info = {}

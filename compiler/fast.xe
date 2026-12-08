@@ -114,6 +114,7 @@ begin
         var type: string := trimmed(raw)
         if type = "int" { return 1 }
         if type = "flt" { return 2 }
+        if type = "string" || type = "str" { return 8 }
         var size: int := str.length(type)
         if size >= 2 && str.char(type, 0) = 42 {
             if size > 7 && str.char(type, 1) = 91 {
@@ -145,6 +146,62 @@ begin
         return memo.number(str.slice(type, 2, close))
     end
 
+    // Where variable v is alive (source offsets): first and last mention, widened by liveRanges over loops.
+    fn mention(c: *[65536]int, v: int, position: int)
+    begin
+        if v < 0 || v >= 1900 { return }
+        if (*c)[20000 + v * 2] < 0 || position < (*c)[20000 + v * 2] { (*c)[20000 + v * 2] := position }
+        if position > (*c)[20001 + v * 2] { (*c)[20001 + v * 2] := position }
+    end
+
+    // A variable mentioned before a loop and inside or after its start lives to the loop's end (the value must survive
+    // the jump back). Parameters and the accumulator live from the start of the function.
+    fn liveRanges(c: *[65536]int)
+    begin
+        var v: int := 0
+        while v < (*c)[0] {
+            if (*c)[entry(v, 6)] >= 0 || (*c)[entry(v, 0)] = -999 || (*c)[20000 + v * 2] < 0 { (*c)[20000 + v * 2] := 0 }
+            // the accumulator lives throughout; with defers (they run at every return) every variable does
+            if (*c)[entry(v, 0)] = -999 || (*c)[6] > 0 { (*c)[20001 + v * 2] := 1000000000000 }
+            v := v + 1
+        }
+        var changed: int := 1
+        while changed = 1 {
+            changed := 0
+            v := 0
+            while v < (*c)[0] {
+                var loop: int := 0
+                while loop < (*c)[91] {
+                    var start: int := (*c)[50000 + loop * 3]
+                    var finish: int := (*c)[50001 + loop * 3]
+                    var first: int := (*c)[20000 + v * 2]
+                    var carried: int := 0
+                    if first < start && (*c)[20001 + v * 2] >= start { carried := 1 }
+                    if first = (*c)[50002 + loop * 3] { carried := 1 }
+                    if carried = 1 && (*c)[20001 + v * 2] < finish {
+                        (*c)[20001 + v * 2] := finish
+                        changed := 1
+                    }
+                    loop := loop + 1
+                }
+                v := v + 1
+            }
+        }
+    end
+
+    // Registers (bit mask) of variables alive at a call at position.
+    fn liveAt(c: *[65536]int, position: int): int
+    begin
+        var mask: int := 0
+        var v: int := 0
+        while v < (*c)[0] {
+            var code: int := (*c)[entry(v, 4)]
+            if code >= 0 && (*c)[20000 + v * 2] <= position && position <= (*c)[20001 + v * 2] { mask := mask | bit(code) }
+            v := v + 1
+        }
+        return mask
+    end
+
     fn entry(v: int, field: int): int
     begin
         return 100 + v * 8 + field
@@ -161,6 +218,8 @@ begin
         (*c)[entry(v, 4)] := -1
         (*c)[entry(v, 5)] := 0
         (*c)[entry(v, 6)] := parameter
+        (*c)[20000 + v * 2] := -1
+        (*c)[20001 + v * 2] := 0
         if type = 2 { (*c)[entry(v, 7)] := 2 } else { (*c)[entry(v, 7)] := 1 }
         (*c)[0] := v + 1
         return v
@@ -201,8 +260,20 @@ begin
         var name: string := text(source, pool, called)
         if name = "alloc" { return -1 }
         if name = "free" { return -2 }
+        // conversions compiled inline (no call)
+        if name = "cast.flt" { return -4 }
+        if name = "cast.int" { return -5 }
+        // printing statements (see printCode)
+        if name = "writeln" { return -6 }
+        if name = "write" { return -7 }
+        // string built-ins: runtime calls (str.char inline)
+        var builtin: int := stringBuiltin(name)
+        if builtin >= 0 { return -20 - builtin }
         var target: int := ast.read(pool, called, 11)
         if target <= 0 { return -3 }
+        var root: int := standardSqrt(source, pool, target - 1)
+        if root = 1 { return -8 }
+        if root = 2 { return -9 }
         return target - 1
     end
 
@@ -210,11 +281,16 @@ begin
     begin
         if target = -1 { return 1 }
         if target = -2 { return 0 }
+        if target = -4 { return 2 }
+        if target = -5 { return 1 }
+        if target = -6 || target = -7 { return 0 }
+        if target = -8 || target = -9 { return 2 }
+        if target <= -20 { return 1 }
         var type: string := trimmed(codegen.functionResultTypeAt(source, pool, target))
         if str.length(type) = 0 || type = "void" { return 0 }
         var code: int := typeCode(type)
         if code = 2 { return 2 }
-        if code = 0 { return -1 }
+        if code = 0 && (str.char(type, 0) != 42 || codegen.typeWords(source, type) != 1) { return -1 }
         return 1
     end
 
@@ -243,17 +319,21 @@ begin
     // Class of the callee's parameter: 1 integer register, 2 float register, 0 unsupported.
     fn parameterClass(source: string, pool: *[12582912]int, target: int, index: int): int
     begin
-        if target = -1 || target = -2 { return 1 }
-        var code: int := typeCode(codegen.functionParameterTypeAt(source, pool, target, index))
+        if target = -1 || target = -2 || target = -4 || target <= -20 { return 1 }
+        if target = -5 || target = -8 || target = -9 { return 2 }
+        var raw: string := trimmed(codegen.functionParameterTypeAt(source, pool, target, index))
+        var code: int := typeCode(raw)
         if code = 2 { return 2 }
-        if code = 0 { return 0 }
+        if code = 0 && (str.length(raw) < 2 || str.char(raw, 0) != 42 || codegen.typeWords(source, raw) != 1) { return 0 }
         return 1
     end
 
     fn classOf(source: string, pool: *[12582912]int, c: *[65536]int, id: int): int
     begin
         var kind: int := ast.read(pool, id, 0)
+        if isRecordAccess(source, pool, c, id) = 1 { return fieldClass(source, pool, c, id) }
         if kind = ast.literalKind() {
+            if ast.read(pool, id, 10) = token.stringKind() { return 1 }
             if str.find(text(source, pool, id), ".") >= 0 { return 2 }
             return 1
         }
@@ -297,8 +377,28 @@ begin
             return
         }
         var kind: int := ast.read(pool, id, 0)
+        if isRecordAccess(source, pool, c, id) = 1 {
+            var holder: int := accessVariable(source, pool, c, id)
+            (*c)[entry(holder, 3)] := (*c)[entry(holder, 3)] + weight(depth)
+            mention(c, holder, ast.read(pool, id, 1))
+            if fieldClass(source, pool, c, id) = 0 {
+                fail(c)
+                return
+            }
+            var position: int := accessIndex(source, pool, c, id)
+            if position >= 0 {
+                scanExpression(source, pool, c, position, depth)
+                if (*c)[2] = 0 && classOf(source, pool, c, position) != 1 { fail(c) }
+            }
+            return
+        }
+        if kind = ast.memberKind() {
+            // other member accesses (nested records, records on the stack) are not supported here
+            fail(c)
+            return
+        }
         if kind = ast.literalKind() {
-            if ast.read(pool, id, 10) != token.numberKind() { fail(c) }
+            if ast.read(pool, id, 10) != token.numberKind() && ast.read(pool, id, 10) != token.stringKind() { fail(c) }
             return
         }
         if kind = ast.nameKind() {
@@ -308,6 +408,7 @@ begin
                 return
             }
             (*c)[entry(v, 3)] := (*c)[entry(v, 3)] + weight(depth)
+            mention(c, v, ast.read(pool, id, 1))
             return
         }
         if kind = ast.unaryKind() {
@@ -318,6 +419,7 @@ begin
             }
             scanExpression(source, pool, c, ast.read(pool, id, 3), depth)
             if operation != 45 && classOf(source, pool, c, ast.read(pool, id, 3)) != 1 { fail(c) }
+            if isStringExpression(source, pool, c, ast.read(pool, id, 3)) = 1 { fail(c) }
             return
         }
         if kind = ast.binaryKind() {
@@ -325,6 +427,11 @@ begin
             scanExpression(source, pool, c, ast.read(pool, id, 3), depth)
             scanExpression(source, pool, c, ast.read(pool, id, 4), depth)
             if (*c)[2] != 0 { return }
+            // strings compare by content and + concatenates: the general code generator does those
+            if isStringExpression(source, pool, c, ast.read(pool, id, 3)) = 1 || isStringExpression(source, pool, c, ast.read(pool, id, 4)) = 1 {
+                fail(c)
+                return
+            }
             var leftClass: int := classOf(source, pool, c, ast.read(pool, id, 3))
             var rightClass: int := classOf(source, pool, c, ast.read(pool, id, 4))
             if leftClass < 1 || rightClass < 1 {
@@ -355,6 +462,7 @@ begin
                 return
             }
             (*c)[entry(v, 3)] := (*c)[entry(v, 3)] + weight(depth)
+            mention(c, v, ast.read(pool, id, 1))
             scanExpression(source, pool, c, ast.read(pool, id, 4), depth)
             if (*c)[2] = 0 && classOf(source, pool, c, ast.read(pool, id, 4)) != 1 { fail(c) }
             return
@@ -369,13 +477,53 @@ begin
                 fail(c)
                 return
             }
+            if target = -6 || target = -7 {
+                // writeln / write: string literals and int or flt values
+                (*c)[4] := 1
+                var printed: int := 0
+                var shown: int := ast.read(pool, id, 6)
+                while shown >= 0 && (*c)[2] = 0 {
+                    if isFloatFormat(source, pool, shown) = 1 {
+                        var formatted: int := argumentAt(pool, shown, 0)
+                        var digits: int := argumentAt(pool, shown, 1)
+                        scanExpression(source, pool, c, formatted, depth)
+                        scanExpression(source, pool, c, digits, depth)
+                        if (*c)[2] = 0 && (classOf(source, pool, c, formatted) != 2 || classOf(source, pool, c, digits) != 1) { fail(c) }
+                    }
+                    else { if isStringLiteral(pool, shown) = 0 {
+                        scanExpression(source, pool, c, shown, depth)
+                        if (*c)[2] = 0 && classOf(source, pool, c, shown) != 1 && classOf(source, pool, c, shown) != 2 { fail(c) }
+                    } }
+                    printed := printed + 1
+                    shown := ast.read(pool, shown, 5)
+                }
+                if printed = 0 { fail(c) }
+                return
+            }
+            if target = -4 || target = -5 || target = -8 || target = -9 {
+                if argumentCount(pool, id) != 1 {
+                    fail(c)
+                    return
+                }
+                var converted: int := argumentAt(pool, id, 0)
+                scanExpression(source, pool, c, converted, depth)
+                if (*c)[2] = 0 && classOf(source, pool, c, converted) != parameterClass(source, pool, target, 0) { fail(c) }
+                return
+            }
             (*c)[4] := 1
             var count: int := argumentCount(pool, id)
             if target >= 0 && count != codegen.parameterCount(source, pool, target) {
                 fail(c)
                 return
             }
-            if target < 0 && count != 1 {
+            if target <= -20 {
+                if count != builtinArity(-20 - target) {
+                    fail(c)
+                    return
+                }
+                if target = -28 { (*c)[4] := (*c)[4] }
+            }
+            if target < 0 && target > -20 && count != 1 {
                 fail(c)
                 return
             }
@@ -415,6 +563,7 @@ begin
                 if ast.read(pool, statement, 10) != 0 { fail(c) }
                 var raw: string := codegen.typeTextForFunction(source, pool, (*c)[3], ast.read(pool, statement, 7), ast.read(pool, statement, 8), 1)
                 var type: int := typeCode(raw)
+                if type = 0 { type := recordType(source, raw) }
                 if type = 0 { fail(c) }
                 else {
                     var value: int := ast.read(pool, statement, 6)
@@ -426,7 +575,10 @@ begin
                             if classOf(source, pool, c, value) != wanted { fail(c) }
                         }
                     }
-                    if addVariable(c, statement, type, typeCapacity(raw), -1) < 0 { fail(c) }
+                    var made: int := addVariable(c, statement, type, typeCapacity(raw), -1)
+                    if made >= 0 { mention(c, made, ast.read(pool, statement, 1)) }
+                    if made < 0 { fail(c) }
+                    else { if type >= 6 { memo.put(recordKey(c, made), recordName(raw)) } }
                 }
             }
             if kind = ast.assignKind() {
@@ -434,16 +586,17 @@ begin
                 var target: int := ast.read(pool, statement, 3)
                 var value: int := ast.read(pool, statement, 4)
                 scanExpression(source, pool, c, value, depth)
-                if ast.read(pool, target, 0) = ast.nameKind() {
+                if ast.read(pool, target, 0) = ast.nameKind() && isRecordAccess(source, pool, c, target) = 0 {
                     var v: int := variableOf(source, pool, c, target)
                     if v < 0 { fail(c) }
                     else {
                         (*c)[entry(v, 3)] := (*c)[entry(v, 3)] + weight(depth)
+                        mention(c, v, ast.read(pool, statement, 1))
                         if (*c)[2] = 0 && classOf(source, pool, c, value) != (*c)[entry(v, 7)] { fail(c) }
                     }
                 }
                 else {
-                    if ast.read(pool, target, 0) = ast.indexKind() {
+                    if ast.read(pool, target, 0) = ast.indexKind() || isRecordAccess(source, pool, c, target) = 1 {
                         scanExpression(source, pool, c, target, depth)
                         if (*c)[2] = 0 && classOf(source, pool, c, value) != classOf(source, pool, c, target) { fail(c) }
                     }
@@ -458,6 +611,18 @@ begin
             }
             if kind = ast.loopKind() {
                 handled := 1
+                // remember the loop's extent: a variable used inside must stay alive around the whole loop
+                if (*c)[91] < 4000 {
+                    var finish: int := ast.read(pool, statement, 2)
+                    var body: int := ast.read(pool, statement, 6)
+                    if body >= 0 && ast.read(pool, body, 2) > finish { finish := ast.read(pool, body, 2) }
+                    (*c)[50000 + (*c)[91] * 3] := ast.read(pool, statement, 1)
+                    (*c)[50001 + (*c)[91] * 3] := finish
+                    // a for loop's own variable (declared once in its header) carries over every iteration
+                    (*c)[50002 + (*c)[91] * 3] := -1
+                    if ast.read(pool, statement, 4) >= 0 { (*c)[50002 + (*c)[91] * 3] := ast.read(pool, ast.read(pool, statement, 4), 1) }
+                    (*c)[91] := (*c)[91] + 1
+                }
                 // a for loop: its declaration runs once, its step every iteration
                 if ast.read(pool, statement, 4) >= 0 { scanStatements(source, pool, c, ast.read(pool, statement, 4), depth, 0) }
                 scanExpression(source, pool, c, ast.read(pool, statement, 3), depth + 1)
@@ -479,13 +644,13 @@ begin
             if kind = ast.expressionKind() {
                 handled := 1
                 var value: int := ast.read(pool, statement, 6)
-                if isCall(source, pool, value) = 0 { fail(c) }
+                if isCall(source, pool, value) = 0 || calleeOf(source, pool, value) = -4 || calleeOf(source, pool, value) = -5 || calleeOf(source, pool, value) = -8 || calleeOf(source, pool, value) = -9 { fail(c) }
                 else { scanExpression(source, pool, c, value, depth) }
             }
             if kind = ast.deferKind() {
                 handled := 1
                 var value: int := ast.read(pool, statement, 6)
-                if top = 0 || (*c)[13] != 0 || (*c)[6] >= 60 || isCall(source, pool, value) = 0 { fail(c) }
+                if top = 0 || (*c)[13] != 0 || (*c)[6] >= 60 || isCall(source, pool, value) = 0 || calleeOf(source, pool, value) <= -4 { fail(c) }
                 else {
                     scanExpression(source, pool, c, value, depth)
                     (*c)[20 + (*c)[6]] := value
@@ -523,7 +688,7 @@ begin
         var kind: int := ast.read(pool, id, 0)
         if kind = ast.literalKind() && ast.read(pool, id, 10) = token.numberKind() {
             var digits: string := text(source, pool, id)
-            if str.find(digits, ".") < 0 && str.length(digits) < 19 {
+            if str.find(digits, ".") < 0 && (str.length(digits) < 19 || fitsInt(digits) = 1) {
                 result[0] := 1
                 result[1] := memo.number(digits)
             }
@@ -536,6 +701,23 @@ begin
             }
         }
         return result
+    end
+
+    // 1 for a 19-digit decimal that is at most 9223372036854775807
+    fn fitsInt(digits: string): int
+    begin
+        var limit: string := "9223372036854775807"
+        if str.length(digits) != 19 { return 0 }
+        var index: int := 0
+        while index < 19 {
+            var have: int := str.char(digits, index)
+            var most: int := str.char(limit, index)
+            if have < 48 || have > 57 { return 0 }
+            if have < most { return 1 }
+            if have > most { return 0 }
+            index := index + 1
+        }
+        return 1
     end
 
     fn small(value: int): int
@@ -583,7 +765,7 @@ begin
         if id < 0 { return 0 }
         var kind: int := ast.read(pool, id, 0)
         if kind = ast.callKind() { return 1 }
-        if kind = ast.unaryKind() { return containsCall(pool, ast.read(pool, id, 3)) }
+        if kind = ast.unaryKind() || kind = ast.memberKind() { return containsCall(pool, ast.read(pool, id, 3)) }
         if kind = ast.binaryKind() || kind = ast.indexKind() {
             if containsCall(pool, ast.read(pool, id, 3)) = 1 { return 1 }
             return containsCall(pool, ast.read(pool, id, 4))
@@ -595,6 +777,11 @@ begin
     begin
         if id < 0 { return 0 }
         var kind: int := ast.read(pool, id, 0)
+        if isRecordAccess(source, pool, c, id) = 1 {
+            if accessVariable(source, pool, c, id) = v { return 1 }
+            return mentions(source, pool, c, accessIndex(source, pool, c, id), v)
+        }
+        if kind = ast.memberKind() { return 1 }
         if kind = ast.nameKind() {
             if variableOf(source, pool, c, id) = v { return 1 }
             return 0
@@ -802,20 +989,77 @@ begin
             }
             return " mov rcx, rax\n sar rcx, 63\n" + masking + " add rax, rcx\n sar rax, " + token.number(shift) + "\n"
         }
-        var maxInt: int := 9223372036854775807
-        var reciprocal: int := (maxInt / divisor) * 2 + ((maxInt % divisor) * 2 + 1) / divisor
-        var negative: string := label(c)
-        var done: string := label(c)
-        var exact: string := label(c)
-        var d: string := token.number(divisor)
-        var code: string := " test rax, rax\n js " + negative + "\n mov rcx, rax\n mov rdx, " + token.number(reciprocal) + "\n mul rdx\n mov rax, rdx\n imul rdx, rdx, " + d + "\n sub rcx, rdx\n cmp rcx, " + d + "\n jb " + exact + "\n"
+        // signed division by a constant as a multiplication by its "magic number" (Hacker's Delight 10-1), the
+        // same branch-free sequence C compilers use
+        var magic: [2]int := signedMagic(divisor)
+        var code: string := " mov rcx, rax\n mov rdx, " + token.number(magic[0]) + "\n imul rdx\n"
+        if magic[0] < 0 { code := code + " add rdx, rcx\n" }
+        if magic[1] > 0 { code := code + " sar rdx, " + token.number(magic[1]) + "\n" }
+        code := code + " mov rax, rdx\n shr rax, 63\n add rax, rdx\n"
         if remainder = 1 {
-            code := code + " sub rcx, " + d + "\n" + exact + ":\n mov rax, rcx\n jmp " + done + "\n" + negative + ":\n mov rcx, " + d + "\n cqo\n idiv rcx\n mov rax, rdx\n" + done + ":\n"
-        }
-        else {
-            code := code + " inc rax\n" + exact + ":\n jmp " + done + "\n" + negative + ":\n mov rcx, " + d + "\n cqo\n idiv rcx\n" + done + ":\n"
+            if divisor <= 2147483647 { code := code + " imul rax, rax, " + token.number(divisor) + "\n" }
+            else { code := code + " mov rdx, " + token.number(divisor) + "\n imul rax, rdx\n" }
+            code := code + " sub rcx, rax\n mov rax, rcx\n"
         }
         return code
+    end
+
+    // ---- unsigned 64-bit helpers for signedMagic (Xe ints are signed; these read the same bits as unsigned)
+    fn unsignedLess(a: int, b: int): int
+    begin
+        var bias: int := -9223372036854775807 - 1
+        return (a ^ bias) < (b ^ bias)
+    end
+
+    // a / b for unsigned a and 0 < b < 2^63
+    fn unsignedDivide(a: int, b: int): int
+    begin
+        if a >= 0 { return a / b }
+        var half: int := (a >> 1) & 9223372036854775807
+        var quotient: int := (half / b) << 1
+        var rest: int := a - quotient * b
+        while unsignedLess(rest, b) = 0 {
+            quotient := quotient + 1
+            rest := rest - b
+        }
+        return quotient
+    end
+
+    // The multiplier and shift for signed division by divisor (divisor >= 3, not a power of two).
+    fn signedMagic(divisor: int): [2]int
+    begin
+        var result: [2]int
+        var two63: int := -9223372036854775807 - 1
+        var ad: int := divisor
+        var anc: int := two63 - 1 - (two63 - unsignedDivide(two63, ad) * ad)
+        var p: int := 63
+        var q1: int := unsignedDivide(two63, anc)
+        var r1: int := two63 - q1 * anc
+        var q2: int := unsignedDivide(two63, ad)
+        var r2: int := two63 - q2 * ad
+        var going: int := 1
+        while going = 1 {
+            p := p + 1
+            q1 := q1 * 2
+            r1 := r1 * 2
+            if unsignedLess(r1, anc) = 0 {
+                q1 := q1 + 1
+                r1 := r1 - anc
+            }
+            q2 := q2 * 2
+            r2 := r2 * 2
+            if unsignedLess(r2, ad) = 0 {
+                q2 := q2 + 1
+                r2 := r2 - ad
+            }
+            var delta: int := ad - r2
+            going := 0
+            if unsignedLess(q1, delta) = 1 || (q1 = delta && r1 = 0) { going := 1 }
+            if p > 200 { going := 0 }
+        }
+        result[0] := q2 + 1
+        result[1] := p - 64
+        return result
     end
 
     // Evaluates an integer expression into register target (never rax/rcx/rdx unless the expression is a leaf).
@@ -829,14 +1073,50 @@ begin
             return " mov " + target + ", " + token.number(constant[1]) + "\n"
         }
         if kind = ast.literalKind() {
+            if ast.read(pool, id, 10) = token.stringKind() { return " lea " + target + ", [rip+.Lstr" + token.number(ast.read(pool, id, 1)) + "]\n" }
             fail(c)
             return ""
+        }
+        if kind = ast.callKind() && calleeOf(source, pool, id) = -28 && containsCall(pool, argumentAt(pool, id, 1)) = 0 {
+            // str.char(s, i): the byte at i
+            var textRegister: string := registerVariable(source, pool, c, argumentAt(pool, id, 0))
+            var textCode: string := ""
+            var heldText: string := ""
+            if str.length(textRegister) = 0 {
+                heldText := takeTemp(c)
+                if (*c)[2] != 0 { return "" }
+                textCode := integer(source, pool, c, argumentAt(pool, id, 0), heldText)
+                textRegister := heldText
+            }
+            var positionRegister: string := registerVariable(source, pool, c, argumentAt(pool, id, 1))
+            var positionCode: string := ""
+            var heldPosition: string := ""
+            if str.length(positionRegister) = 0 {
+                heldPosition := takeTemp(c)
+                if (*c)[2] != 0 { return "" }
+                positionCode := integer(source, pool, c, argumentAt(pool, id, 1), heldPosition)
+                positionRegister := heldPosition
+            }
+            if str.length(heldPosition) > 0 { dropTemp(c, heldPosition) }
+            if str.length(heldText) > 0 { dropTemp(c, heldText) }
+            return textCode + positionCode + " movzx " + low32(target) + ", byte ptr [" + textRegister + "+" + positionRegister + "]\n"
+        }
+        if isRecordAccess(source, pool, c, id) = 1 {
+            var combined: string := fieldAddress(source, pool, c, id, target)
+            return codePart(combined) + " mov " + target + ", qword ptr " + addressPart(combined) + "\n"
         }
         if kind = ast.nameKind() {
             var v: int := variableOf(source, pool, c, id)
             var place: string := location(c, v)
             if place = target { return "" }
             return " mov " + target + ", " + place + "\n"
+        }
+        if kind = ast.callKind() && calleeOf(source, pool, id) = -5 {
+            var truncated: string := takeFloat(c)
+            if (*c)[2] != 0 { return "" }
+            var converting: string := float(source, pool, c, argumentAt(pool, id, 0), truncated)
+            dropFloat(c, truncated)
+            return converting + " cvttsd2si " + target + ", " + truncated + "\n"
         }
         if target = "rax" && kind = ast.binaryKind() && containsCall(pool, ast.read(pool, id, 4)) = 1 && isComparison(ast.read(pool, id, 10)) = 0 && ast.read(pool, id, 10) != 260 && ast.read(pool, id, 10) != 261 && str.length(operand(source, pool, c, ast.read(pool, id, 4))) = 0 { return binary(source, pool, c, id, target) }
         if target = "rax" { return viaTemp(source, pool, c, id) }
@@ -968,6 +1248,8 @@ begin
         if operation = 124 { return " or " + target + ", " + value + "\n" }
         if operation = 94 { return " xor " + target + ", " + value + "\n" }
         if operation = 42 {
+            if value = "3" || value = "5" || value = "9" { return " lea " + target + ", [" + target + "+" + target + "*" + token.number(str.char(value, 0) - 49) + "]\n" }
+            if value = "2" { return " add " + target + ", " + target + "\n" }
             if isImmediate(value) = 1 { return " imul " + target + ", " + target + ", " + value + "\n" }
             return " imul " + target + ", " + value + "\n"
         }
@@ -1155,6 +1437,72 @@ begin
     end
 
     // Computes the address parts of (*a)[i]: returns [setup code, address text] via c[17..].
+    // Bounds checks already made in straight-line code: (array variable, index variable) pairs in slots 60000+; slot 94
+    // counts them and slot 93 says whether the statement being generated may add one (it runs unconditionally). The
+    // list is cleared at every place control can arrive from elsewhere (loop tops and tests, else blocks, merges).
+    fn checked(c: *[65536]int, array: int, index: int): int
+    begin
+        var k: int := 0
+        while k < (*c)[94] {
+            if (*c)[60000 + k * 2] = array && (*c)[60001 + k * 2] = index { return 1 }
+            k := k + 1
+        }
+        return 0
+    end
+
+    fn remember(c: *[65536]int, array: int, index: int)
+    begin
+        if (*c)[93] = 0 || (*c)[94] >= 32 { return }
+        (*c)[60000 + (*c)[94] * 2] := array
+        (*c)[60001 + (*c)[94] * 2] := index
+        (*c)[94] := (*c)[94] + 1
+    end
+
+    // a variable changed: checks made with it (as array or index) no longer hold
+    fn forget(c: *[65536]int, v: int)
+    begin
+        var k: int := 0
+        var kept: int := 0
+        while k < (*c)[94] {
+            if (*c)[60000 + k * 2] != v && (*c)[60001 + k * 2] != v {
+                (*c)[60000 + kept * 2] := (*c)[60000 + k * 2]
+                (*c)[60001 + kept * 2] := (*c)[60001 + k * 2]
+                kept := kept + 1
+            }
+            k := k + 1
+        }
+        (*c)[94] := kept
+    end
+
+    fn forgetAll(c: *[65536]int)
+    begin
+        (*c)[94] := 0
+    end
+
+    fn containsLogical(pool: *[12582912]int, id: int): int
+    begin
+        if id < 0 { return 0 }
+        var kind: int := ast.read(pool, id, 0)
+        if kind = ast.binaryKind() {
+            if ast.read(pool, id, 10) = 260 || ast.read(pool, id, 10) = 261 { return 1 }
+            if containsLogical(pool, ast.read(pool, id, 3)) = 1 { return 1 }
+            return containsLogical(pool, ast.read(pool, id, 4))
+        }
+        if kind = ast.unaryKind() || kind = ast.memberKind() { return containsLogical(pool, ast.read(pool, id, 3)) }
+        if kind = ast.indexKind() {
+            if containsLogical(pool, ast.read(pool, id, 3)) = 1 { return 1 }
+            return containsLogical(pool, ast.read(pool, id, 4))
+        }
+        if kind = ast.callKind() {
+            var argument: int := ast.read(pool, id, 6)
+            while argument >= 0 {
+                if containsLogical(pool, argument) = 1 { return 1 }
+                argument := ast.read(pool, argument, 5)
+            }
+        }
+        return 0
+    end
+
     fn elementAddress(source: string, pool: *[12582912]int, c: *[65536]int, id: int, scratch: string): string
     begin
         var base: int := ast.read(pool, ast.read(pool, id, 3), 3)
@@ -1178,9 +1526,14 @@ begin
             indexRegister := scratch
         }
         var limit: string := token.number(capacity)
-        if capacity > 2147483647 { code := code + " mov rdx, " + limit + "\n cmp " + indexRegister + ", rdx\n" }
-        else { code := code + " cmp " + indexRegister + ", " + limit + "\n" }
-        code := code + " jae .LxeArrayIndexFail\n"
+        var indexVariable: int := -1
+        if ast.read(pool, index, 0) = ast.nameKind() && indexRegister != scratch { indexVariable := variableOf(source, pool, c, index) }
+        if indexVariable < 0 || checked(c, v, indexVariable) = 0 {
+            if capacity > 2147483647 { code := code + " mov rdx, " + limit + "\n cmp " + indexRegister + ", rdx\n" }
+            else { code := code + " cmp " + indexRegister + ", " + limit + "\n" }
+            code := code + " jae .LxeArrayIndexFail\n"
+            if indexVariable >= 0 { remember(c, v, indexVariable) }
+        }
         if str.length(baseRegister) = 0 {
             code := code + " mov rax, " + location(c, v) + "\n"
             baseRegister := "rax"
@@ -1224,6 +1577,26 @@ begin
     begin
         if (*c)[2] != 0 { return "" }
         var kind: int := ast.read(pool, id, 0)
+        // cast.flt(int): the int value converted (below)
+        if kind = ast.callKind() && calleeOf(source, pool, id) = -4 { return float(source, pool, c, argumentAt(pool, id, 0), target) }
+        if kind = ast.callKind() && (calleeOf(source, pool, id) = -8 || calleeOf(source, pool, id) = -9) {
+            var rooted: string := float(source, pool, c, argumentAt(pool, id, 0), target)
+            if calleeOf(source, pool, id) = -9 { return rooted + " sqrtsd " + target + ", " + target + "\n" }
+            var zero: string := takeFloat(c)
+            if (*c)[2] != 0 { return "" }
+            var positive: string := label(c)
+            var finished: string := label(c)
+            dropFloat(c, zero)
+            // math.sqrt: 0.0 at or below zero (NaN goes to sqrtsd, as the library function does)
+            return rooted + " xorpd " + zero + ", " + zero + "\n ucomisd " + target + ", " + zero + "\n jp " + positive + "\n ja " + positive + "\n movapd " + target + ", " + zero + "\n jmp " + finished + "\n" + positive + ":\n sqrtsd " + target + ", " + target + "\n" + finished + ":\n"
+        }
+        if isRecordAccess(source, pool, c, id) = 1 && fieldClass(source, pool, c, id) = 2 {
+            var scratch: string := takeTemp(c)
+            if (*c)[2] != 0 { return "" }
+            var combined: string := fieldAddress(source, pool, c, id, scratch)
+            dropTemp(c, scratch)
+            return codePart(combined) + " movsd " + target + ", qword ptr " + addressPart(combined) + "\n"
+        }
         if classOf(source, pool, c, id) = 1 {
             var temp: string := takeTemp(c)
             if (*c)[2] != 0 { return "" }
@@ -1261,6 +1634,9 @@ begin
             if operation = 47 { name := "divsd" }
             var left: int := ast.read(pool, id, 3)
             var right: int := ast.read(pool, id, 4)
+            // 2.0 * x and x * 2.0 are exactly x + x (one add instead of a constant load and a multiply)
+            if operation = 42 && ast.read(pool, left, 0) = ast.literalKind() && text(source, pool, left) = "2.0" { return float(source, pool, c, right, target) + " addsd " + target + ", " + target + "\n" }
+            if operation = 42 && ast.read(pool, right, 0) = ast.literalKind() && text(source, pool, right) = "2.0" { return float(source, pool, c, left, target) + " addsd " + target + ", " + target + "\n" }
             var rightDirect: string := floatOperand(source, pool, c, right)
             if str.length(rightDirect) > 0 {
                 return float(source, pool, c, left, target) + " " + name + " " + target + ", " + rightDirect + "\n"
@@ -1326,19 +1702,30 @@ begin
         var target: int := calleeOf(source, pool, id)
         var name: string := "xe.alloc"
         if target = -2 { name := "xe.free" }
+        if target <= -20 { name := builtinLabel(-20 - target) }
+        // str.append(b, str.number(x)) appends the digits directly, without making the number's string first
+        var fused: int := -1
+        if target = -21 && argumentCount(pool, id) = 2 {
+            var second: int := argumentAt(pool, id, 1)
+            if ast.read(pool, second, 0) = ast.callKind() && calleeOf(source, pool, second) = -22 && argumentCount(pool, second) = 1 {
+                fused := second
+                name := "xestr.appendnumber"
+            }
+        }
         if target >= 0 { name := codegen.functionLabel(codegen.qualifiedFunctionName(source, pool, target)) }
         // registers to preserve
         var saved: [16]int
         var savedCount: int := 0
         var code: int := 5
+        var alive: int := liveAt(c, ast.read(pool, id, 1))
         while code < 11 {
-            if (((*c)[11] | (*c)[17]) & bit(code)) != 0 {
+            if ((((*c)[11] & alive) | (*c)[17]) & bit(code)) != 0 {
                 saved[savedCount] := code
                 savedCount := savedCount + 1
             }
             code := code + 1
         }
-        var floatMask: int := (*c)[12] | (*c)[19]
+        var floatMask: int := ((*c)[12] & alive) | (*c)[19]
         var floatCount: int := 0
         var xmm: int := 1
         while xmm < 16 {
@@ -1385,7 +1772,7 @@ begin
         var allSimple: int := 1
         var argument: int := 0
         while argument < count {
-            var value: int := argumentAt(pool, id, argument)
+            var value: int := callArgument(pool, id, fused, argument)
             if parameterClass(source, pool, target, argument) = 2 || simpleArgument(source, pool, c, value) = 0 { allSimple := 0 }
             // a simple argument may read a variable that lives in an argument register
             argument := argument + 1
@@ -1395,10 +1782,10 @@ begin
             var reads: int := 0
             argument := 0
             while argument < count {
-                var value: int := argumentAt(pool, id, argument)
+                var value: int := callArgument(pool, id, fused, argument)
                 var later: int := argument + 1
                 while later < count {
-                    var laterValue: int := argumentAt(pool, id, later)
+                    var laterValue: int := callArgument(pool, id, fused, later)
                     var register: string := operand(source, pool, c, laterValue)
                     if ast.read(pool, laterValue, 0) = ast.binaryKind() { register := registerVariable(source, pool, c, ast.read(pool, laterValue, 3)) }
                     if register = argName(argument) { reads := 1 }
@@ -1411,14 +1798,14 @@ begin
         if allSimple = 1 {
             argument := 0
             while argument < count {
-                output := str.append(output, simpleArgumentCode(source, pool, c, argumentAt(pool, id, argument), argName(argument)))
+                output := str.append(output, simpleArgumentCode(source, pool, c, callArgument(pool, id, fused, argument), argName(argument)))
                 argument := argument + 1
             }
         }
         else {
             argument := 0
             while argument < count {
-                var value: int := argumentAt(pool, id, argument)
+                var value: int := callArgument(pool, id, fused, argument)
                 if parameterClass(source, pool, target, argument) = 2 {
                     var floating: string := takeFloat(c)
                     output := str.append(output, float(source, pool, c, value, floating) + " sub rsp, 8\n movsd qword ptr [rsp], " + floating + "\n")
@@ -1485,6 +1872,13 @@ begin
         return output
     end
 
+    // argument index of a call; for a fused str.append(b, str.number(x)) (fused = the str.number call) argument 1 is x
+    fn callArgument(pool: *[12582912]int, id: int, fused: int, index: int): int
+    begin
+        if fused >= 0 && index = 1 { return argumentAt(pool, fused, 0) }
+        return argumentAt(pool, id, index)
+    end
+
     // ---------------------------------------------------------- statements
     fn assignVariable(source: string, pool: *[12582912]int, c: *[65536]int, v: int, value: int): string
     begin
@@ -1529,10 +1923,59 @@ begin
         return code + " mov " + place + ", " + temp + "\n"
     end
 
+    // a[X] := a[X] op v (the same element on both sides, no calls): the address and its bounds check are made once,
+    // then a load, the operation and a store (floats: + - * /; ints: + - straight to memory). "" when it does not apply.
+    fn compoundElement(source: string, pool: *[12582912]int, c: *[65536]int, target: int, value: int, v: int): string
+    begin
+        if ((*c)[entry(v, 1)] != 3 && (*c)[entry(v, 1)] != 4) || ast.read(pool, value, 0) != ast.binaryKind() || inRegister(c, v) = 0 || containsCall(pool, value) = 1 { return "" }
+        var left: int := ast.read(pool, value, 3)
+        if ast.read(pool, left, 0) != ast.indexKind() || text(source, pool, left) != text(source, pool, target) { return "" }
+        var operation: int := ast.read(pool, value, 10)
+        var floating: int := (*c)[entry(v, 1)] = 4
+        var name: string := ""
+        if operation = 43 { name := "add" }
+        if operation = 45 { name := "sub" }
+        if floating = 1 && operation = 42 { name := "mul" }
+        if floating = 1 && operation = 47 { name := "div" }
+        if str.length(name) = 0 { return "" }
+        var right: int := ast.read(pool, value, 4)
+        var indexTemp: string := takeTemp(c)
+        if (*c)[2] != 0 { return "" }
+        var combined: string := elementAddress(source, pool, c, target, indexTemp)
+        var address: string := addressPart(combined)
+        hold(c, indexTemp)
+        var code: string := codePart(combined)
+        if floating = 1 {
+            var amount: string := takeFloat(c)
+            var element: string := takeFloat(c)
+            if (*c)[2] != 0 { return "" }
+            code := code + float(source, pool, c, right, amount)
+            code := code + " movsd " + element + ", qword ptr " + address + "\n " + name + "sd " + element + ", " + amount + "\n movsd qword ptr " + address + ", " + element + "\n"
+            dropFloat(c, element)
+            dropFloat(c, amount)
+        }
+        else {
+            var direct: string := operand(source, pool, c, right)
+            var constant: [2]int := literalValue(source, pool, right)
+            if str.length(direct) > 0 && isMemory(direct) = 0 && (isImmediate(direct) = 0 || small(constant[1]) = 1) { code := code + " " + name + " qword ptr " + address + ", " + direct + "\n" }
+            else {
+                var amount: string := takeTemp(c)
+                if (*c)[2] != 0 { return "" }
+                code := code + integer(source, pool, c, right, amount) + " " + name + " qword ptr " + address + ", " + amount + "\n"
+                dropTemp(c, amount)
+            }
+        }
+        release(c, indexTemp)
+        dropTemp(c, indexTemp)
+        return code
+    end
+
     fn assignElement(source: string, pool: *[12582912]int, c: *[65536]int, target: int, value: int): string
     begin
         var base: int := ast.read(pool, ast.read(pool, target, 3), 3)
         var v: int := variableOf(source, pool, c, base)
+        var compound: string := compoundElement(source, pool, c, target, value, v)
+        if str.length(compound) > 0 { return compound }
         if (*c)[entry(v, 1)] = 4 {
             var floating: string := takeFloat(c)
             var indexTemp: string := takeTemp(c)
@@ -1627,7 +2070,7 @@ begin
         var count: int := argumentCount(pool, call)
         if count = 1 {
             output := str.append(output, assignVariable(source, pool, c, findVariable(c, -2), argumentAt(pool, call, 0)))
-            return output + " jmp .Lq" + token.number((*c)[3]) + "_top\n"
+            return output + tailJump(source, pool, c)
         }
         var temps: [6]string
         var index: int := 0
@@ -1646,7 +2089,50 @@ begin
             dropTemp(c, temps[index])
             index := index + 1
         }
-        return output + " jmp .Lq" + token.number((*c)[3]) + "_top\n"
+        return output + tailJump(source, pool, c)
+    end
+
+    // text with every occurrence of old (which starts with a space) replaced by new
+    fn replaceAll(text: string, old: string, new: string): string
+    begin
+        var size: int := str.length(text)
+        var width: int := str.length(old)
+        var out: string := str.builder("")
+        var copied: int := 0
+        var index: int := 0
+        while index + width <= size {
+            var matched: int := 0
+            if str.char(text, index) = 32 {
+                matched := 1
+                var k: int := 1
+                while k < width && matched = 1 {
+                    if str.char(text, index + k) != str.char(old, k) { matched := 0 }
+                    k := k + 1
+                }
+            }
+            if matched = 1 {
+                out := str.append(out, str.slice(text, copied, index))
+                out := str.append(out, new)
+                index := index + width
+                copied := index
+            }
+            else { index := index + 1 }
+        }
+        if copied = 0 { return text }
+        return str.append(out, str.slice(text, copied, size))
+    end
+
+    // The jump back to the top of a tail-recursive function: past its leading guard while the guard is false.
+    fn tailJump(source: string, pool: *[12582912]int, c: *[65536]int): string
+    begin
+        var top: string := " jmp .Lq" + token.number((*c)[3]) + "_top\n"
+        if (*c)[90] = 0 { return top }
+        var guard: int := (*c)[90] - 1
+        var test: string := branchFalse(source, pool, c, ast.read(pool, guard, 3), ".Lq" + token.number((*c)[3]) + "_body")
+        // the guard is true here: when its body is a single return, finish right away instead of testing again at the top
+        var only: int := ast.read(pool, ast.read(pool, guard, 6), 6)
+        if only >= 0 && ast.read(pool, only, 0) = ast.returnKind() && ast.read(pool, only, 5) < 0 && selfCallSide(source, pool, c, ast.read(pool, only, 6)) < 0 { return test + returnCode(source, pool, c, only) }
+        return test + top
     end
 
     fn returnCode(source: string, pool: *[12582912]int, c: *[65536]int, statement: int): string
@@ -1745,6 +2231,26 @@ begin
         return variableOf(source, pool, c, ast.read(pool, statement, 3))
     end
 
+    // In "if v % 2^k = 0 { ... := v / 2^k }" the division is exact whenever its value is used, so a branch-free
+    // select may compute it with one arithmetic shift (no rounding fix-up for negative numbers). Returns that code
+    // (into target) or "" when value/condition do not have this shape.
+    fn exactHalving(source: string, pool: *[12582912]int, c: *[65536]int, condition: int, value: int, side: int, target: string): string
+    begin
+        var operation: int := ast.read(pool, condition, 10)
+        if operation != 256 && operation != 257 { return "" }
+        if (operation = 256 && side != 1) || (operation = 257 && side != 0) { return "" }
+        var modulo: int := ast.read(pool, condition, 3)
+        var zero: [2]int := literalValue(source, pool, ast.read(pool, condition, 4))
+        if zero[0] != 1 || zero[1] != 0 || modulo < 0 || ast.read(pool, modulo, 0) != ast.binaryKind() || ast.read(pool, modulo, 10) != 37 { return "" }
+        if value < 0 || ast.read(pool, value, 0) != ast.binaryKind() || ast.read(pool, value, 10) != 47 { return "" }
+        var divisor: [2]int := literalValue(source, pool, ast.read(pool, value, 4))
+        var modulus: [2]int := literalValue(source, pool, ast.read(pool, modulo, 4))
+        if divisor[0] != 1 || modulus[0] != 1 || divisor[1] != modulus[1] || powerShift(divisor[1]) <= 0 { return "" }
+        var v: int := variableOf(source, pool, c, ast.read(pool, value, 3))
+        if v < 0 || v != variableOf(source, pool, c, ast.read(pool, modulo, 3)) || (*c)[entry(v, 7)] != 1 { return "" }
+        return " mov " + target + ", " + location(c, v) + "\n sar " + target + ", " + token.number(powerShift(divisor[1])) + "\n"
+    end
+
     fn convertBranch(source: string, pool: *[12582912]int, c: *[65536]int, statement: int): string
     begin
         var condition: int := ast.read(pool, statement, 3)
@@ -1790,16 +2296,58 @@ begin
             index := index + 1
         }
         var output: string := str.builder("")
+        // x := (x % 2^k = 0) ? x / 2^k : other, x in a register: shift x in place (as LLVM does), testing a copy of its
+        // low bits afterwards, so no extra copy of x sits on the loop's critical path
+        if yesCount = 1 && noCount = 1 && assignedVariable(source, pool, c, all[0]) = assignedVariable(source, pool, c, all[1]) {
+            var x: int := assignedVariable(source, pool, c, all[0])
+            var halving: int := -1
+            if inRegister(c, x) = 1 && (*c)[entry(x, 7)] = 1 {
+                index := 0
+                while index < 2 {
+                    var shifted: string := exactHalving(source, pool, c, condition, ast.read(pool, all[index], 4), side[index], "r11")
+                    if str.length(shifted) > 0 && variableOf(source, pool, c, ast.read(pool, ast.read(pool, all[index], 4), 3)) = x {
+                        // the low bits are kept in a 32-bit copy and tested with a 32-bit constant
+                        var power: [2]int := literalValue(source, pool, ast.read(pool, ast.read(pool, all[index], 4), 4))
+                        if power[1] <= 1073741824 { halving := index }
+                    }
+                    index := index + 1
+                }
+            }
+            if halving >= 0 {
+                var other: int := 1 - halving
+                var bits: string := takeTemp(c)
+                var value: string := takeTemp(c)
+                if (*c)[2] != 0 { return "" }
+                var register: string := location(c, x)
+                var divisor: [2]int := literalValue(source, pool, ast.read(pool, ast.read(pool, all[halving], 4), 4))
+                output := str.append(output, " mov " + low32(bits) + ", " + low32(register) + "\n")
+                output := str.append(output, integer(source, pool, c, ast.read(pool, all[other], 4), value))
+                output := str.append(output, " sar " + register + ", " + token.number(powerShift(divisor[1])) + "\n test " + low32(bits) + ", " + token.number(divisor[1] - 1) + "\n cmovne " + register + ", " + value + "\n")
+                dropTemp(c, value)
+                dropTemp(c, bits)
+                return output
+            }
+        }
         var temps: [4]string
         index := 0
         while index < total {
             temps[index] := takeTemp(c)
             if (*c)[2] != 0 { return "" }
-            output := str.append(output, integer(source, pool, c, ast.read(pool, all[index], 4), temps[index]))
+            var exact: string := exactHalving(source, pool, c, condition, ast.read(pool, all[index], 4), side[index], temps[index])
+            if str.length(exact) > 0 { output := str.append(output, exact) }
+            else { output := str.append(output, integer(source, pool, c, ast.read(pool, all[index], 4), temps[index])) }
             index := index + 1
         }
         output := str.append(output, comparison(source, pool, c, condition))
         var taken: string := lastCondition(c)
+        if yesCount = 1 && noCount = 1 && assignedVariable(source, pool, c, all[0]) = assignedVariable(source, pool, c, all[1]) {
+            // x := cond ? a : b   ->  mov x, b (flags stay) ; cmov<cond> x, a
+            var single: string := location(c, assignedVariable(source, pool, c, all[0]))
+            output := str.append(output, " mov " + single + ", " + temps[1] + "\n cmov" + taken + " " + single + ", " + temps[0] + "\n")
+            dropTemp(c, temps[0])
+            dropTemp(c, temps[1])
+            return output
+        }
         index := 0
         while index < total {
             var place: string := location(c, assignedVariable(source, pool, c, all[index]))
@@ -1823,8 +2371,15 @@ begin
         var statement: int := first
         while statement >= 0 && (*c)[2] = 0 {
             var kind: int := ast.read(pool, statement, 0)
+            // bounds checks may be remembered only in statements that run unconditionally from start to end
+            (*c)[93] := 0
+            if kind = ast.variableKind() && containsLogical(pool, ast.read(pool, statement, 6)) = 0 { (*c)[93] := 1 }
+            if kind = ast.assignKind() && containsLogical(pool, ast.read(pool, statement, 3)) = 0 && containsLogical(pool, ast.read(pool, statement, 4)) = 0 { (*c)[93] := 1 }
+            if kind = ast.expressionKind() && containsLogical(pool, ast.read(pool, statement, 6)) = 0 { (*c)[93] := 1 }
+            if kind = ast.branchKind() || kind = ast.loopKind() || kind = ast.returnKind() { forgetAll(c) }
             if kind = ast.variableKind() {
                 var v: int := findVariable(c, statement)
+                forget(c, v)
                 var value: int := ast.read(pool, statement, 6)
                 if value >= 0 { output := str.append(output, assignVariable(source, pool, c, v, value)) }
                 else {
@@ -1841,8 +2396,15 @@ begin
             if kind = ast.assignKind() {
                 var target: int := ast.read(pool, statement, 3)
                 var value: int := ast.read(pool, statement, 4)
-                if ast.read(pool, target, 0) = ast.nameKind() { output := str.append(output, assignVariable(source, pool, c, variableOf(source, pool, c, target), value)) }
-                else { output := str.append(output, assignElement(source, pool, c, target, value)) }
+                if isRecordAccess(source, pool, c, target) = 1 { output := str.append(output, assignField(source, pool, c, target, value)) }
+                else {
+                    if ast.read(pool, target, 0) = ast.nameKind() {
+                        var assigned: int := variableOf(source, pool, c, target)
+                        output := str.append(output, assignVariable(source, pool, c, assigned, value))
+                        forget(c, assigned)
+                    }
+                    else { output := str.append(output, assignElement(source, pool, c, target, value)) }
+                }
             }
             var converted: string := ""
             if kind = ast.branchKind() { converted := convertBranch(source, pool, c, statement) }
@@ -1852,6 +2414,7 @@ begin
                 output := str.append(output, branchFalse(source, pool, c, ast.read(pool, statement, 3), no))
                 output := str.append(output, block(source, pool, c, ast.read(pool, statement, 6)))
                 var other: int := ast.read(pool, statement, 4)
+                forgetAll(c)
                 if other >= 0 {
                     var done: string := label(c)
                     output := str.append(output, " jmp " + done + "\n" + no + ":\n")
@@ -1860,20 +2423,457 @@ begin
                 }
                 else { output := str.append(output, no + ":\n") }
             }
+            if kind = ast.branchKind() && statement + 1 = (*c)[90] { output := str.append(output, ".Lq" + token.number((*c)[3]) + "_body:\n") }
             if kind = ast.loopKind() {
                 var top: string := label(c)
                 var test: string := label(c)
                 if ast.read(pool, statement, 4) >= 0 { output := str.append(output, statements(source, pool, c, ast.read(pool, statement, 4))) }
                 output := str.append(output, " jmp " + test + "\n .p2align 4\n" + top + ":\n")
+                forgetAll(c)
                 output := str.append(output, block(source, pool, c, ast.read(pool, statement, 6)))
+                forgetAll(c)
                 if ast.read(pool, statement, 4) >= 0 { output := str.append(output, statements(source, pool, c, ast.read(pool, statement, 7))) }
+                forgetAll(c)
                 output := str.append(output, test + ":\n")
                 output := str.append(output, branchTrue(source, pool, c, ast.read(pool, statement, 3), top))
             }
             if kind = ast.returnKind() { output := str.append(output, returnCode(source, pool, c, statement)) }
-            if kind = ast.expressionKind() { output := str.append(output, callCode(source, pool, c, ast.read(pool, statement, 6))) }
+            if kind = ast.branchKind() || kind = ast.loopKind() || kind = ast.returnKind() { forgetAll(c) }
+            (*c)[93] := 0
+            if kind = ast.expressionKind() {
+                var called: int := ast.read(pool, statement, 6)
+                var printing: int := calleeOf(source, pool, called)
+                if printing = -6 || printing = -7 {
+                    var shown: int := ast.read(pool, called, 6)
+                    while shown >= 0 {
+                        var newline: int := 0
+                        if printing = -6 && ast.read(pool, shown, 5) < 0 { newline := 1 }
+                        output := str.append(output, printCode(source, pool, c, shown, newline))
+                        shown := ast.read(pool, shown, 5)
+                    }
+                }
+                else { output := str.append(output, callCode(source, pool, c, called)) }
+            }
             statement := ast.read(pool, statement, 5)
         }
+        return output
+    end
+
+    // flt.format(value, decimals) with exactly two arguments
+    fn isFloatFormat(source: string, pool: *[12582912]int, id: int): int
+    begin
+        if id < 0 || ast.read(pool, id, 0) != ast.callKind() { return 0 }
+        var called: int := ast.read(pool, id, 3)
+        if called < 0 || ast.read(pool, called, 0) != ast.nameKind() || text(source, pool, called) != "flt.format" { return 0 }
+        if argumentCount(pool, id) != 2 { return 0 }
+        return 1
+    end
+
+    // ------------------------------------------------------------ strings
+    // String values are pointers (class 1). The string built-ins below are runtime calls; str.char is inline.
+    fn stringBuiltin(name: string): int
+    begin
+        if name = "str.length" { return 0 }
+        if name = "str.append" { return 1 }
+        if name = "str.number" { return 2 }
+        if name = "str.builder" { return 3 }
+        if name = "str.slice" { return 4 }
+        if name = "str.find" { return 5 }
+        if name = "str.equal" { return 6 }
+        if name = "str.fromchar" { return 7 }
+        if name = "str.char" { return 8 }
+        return -1
+    end
+
+    fn builtinArity(index: int): int
+    begin
+        if index = 0 || index = 2 || index = 3 || index = 7 { return 1 }
+        if index = 4 { return 3 }
+        return 2
+    end
+
+    fn builtinLabel(index: int): string
+    begin
+        if index = 0 { return "xestr.length" }
+        if index = 1 { return "xestr.append" }
+        if index = 2 { return "xestr.number" }
+        if index = 3 { return "xestr.builder" }
+        if index = 4 { return "xestr.slice" }
+        if index = 5 { return "xestr.find" }
+        if index = 6 { return "xestr.equal" }
+        if index = 7 { return "xestr.fromchar" }
+        return "xestr.char"
+    end
+
+    // 1 when an expression is a string (a literal, a string variable or a call that returns one).
+    fn isStringExpression(source: string, pool: *[12582912]int, c: *[65536]int, id: int): int
+    begin
+        if id < 0 { return 0 }
+        var kind: int := ast.read(pool, id, 0)
+        if kind = ast.literalKind() && ast.read(pool, id, 10) = token.stringKind() { return 1 }
+        if kind = ast.nameKind() {
+            var v: int := variableOf(source, pool, c, id)
+            if v >= 0 && (*c)[entry(v, 1)] = 8 { return 1 }
+            return 0
+        }
+        if kind = ast.callKind() {
+            var target: int := calleeOf(source, pool, id)
+            if target = -21 || target = -22 || target = -23 || target = -24 || target = -27 { return 1 }
+            if target >= 0 {
+                var type: string := trimmed(codegen.functionResultTypeAt(source, pool, target))
+                if type = "string" || type = "str" { return 1 }
+            }
+        }
+        return 0
+    end
+
+    // ------------------------------------------------------------ square roots
+    // The body of a function without white space (and without begin/end).
+    fn compactBody(source: string, pool: *[12582912]int, functionId: int): string
+    begin
+        var body: string := str.slice(source, ast.read(pool, functionId, 7), ast.read(pool, functionId, 8))
+        var compact: string := str.builder("")
+        var index: int := 0
+        while index < str.length(body) {
+            var character: int := str.char(body, index)
+            if character != 32 && character != 9 && character != 10 && character != 13 { compact := str.append(compact, token.character(character)) }
+            index := index + 1
+        }
+        var size: int := str.length(compact)
+        if size >= 8 && str.slice(compact, 0, 5) = "begin" && str.slice(compact, size - 3, size) = "end" { return str.slice(compact, 5, size - 3) }
+        return compact
+    end
+
+    // 1 for the standard library's math.sqrt / math.sqrt_raw / mathx.sqrt_raw (compiled inline as sqrtsd, math.sqrt
+    // with its "0.0 at or below zero" rule), 0 for anything else, including user functions of the same name.
+    fn standardSqrt(source: string, pool: *[12582912]int, target: int): int
+    begin
+        if target < 0 { return 0 }
+        var key: string := "fast.sqrt:" + str.number(target)
+        if memo.has(key) = 1 { return memo.number(memo.get(key)) }
+        var name: string := codegen.qualifiedFunctionName(source, pool, target)
+        var result: int := 0
+        var body: string := compactBody(source, pool, target)
+        if (name = "math.sqrt_raw" || name = "mathx.sqrt_raw") && body = "asm{sqrtsdxmm0,xmm0leaveret}returnvalue" { result := 2 }
+        if name = "math.sqrt" && body = "ifvalue<=0.0{return0.0}returnsqrt_raw(value)" {
+            // its sqrt_raw must be the standard one too
+            var other: int := ast.read(pool, target, 10)
+            while other >= 0 {
+                if codegen.qualifiedFunctionName(source, pool, other) = "math.sqrt_raw" && compactBody(source, pool, other) = "asm{sqrtsdxmm0,xmm0leaveret}returnvalue" { result := 1 }
+                other := ast.read(pool, other, 5)
+            }
+        }
+        memo.putNumber(key, result)
+        return result
+    end
+
+    // ------------------------------------------------------------ records
+    // Variables of type 6 (*[N]Rec, an array of records) and 7 (*Rec, a pointer to a record) hold a pointer; their
+    // one-word fields (int, flt, pointers) are read and written in place: (*a)[i].f, (*p).f and p.f.
+    fn recordName(raw: string): string
+    begin
+        var type: string := trimmed(raw)
+        if str.length(type) < 2 || str.char(type, 0) != 42 { return "" }
+        if str.char(type, 1) = 91 {
+            var close: int := str.find(type, "]")
+            if close < 3 { return "" }
+            var digit: int := 2
+            while digit < close {
+                if str.char(type, digit) < 48 || str.char(type, digit) > 57 { return "" }
+                digit := digit + 1
+            }
+            return str.slice(type, close + 1, str.length(type))
+        }
+        return str.slice(type, 1, str.length(type))
+    end
+
+    fn recordType(source: string, raw: string): int
+    begin
+        var name: string := recordName(raw)
+        if str.length(name) = 0 || str.find(name, "[") >= 0 || str.char(name, 0) = 42 || codegen.recordWordCount(source, name) <= 0 { return 0 }
+        if str.char(trimmed(raw), 1) = 91 {
+            if typeCapacity(raw) <= 0 || typeCapacity(raw) > 268435456 { return 0 }
+            return 6
+        }
+        return 7
+    end
+
+    fn recordKey(c: *[65536]int, v: int): string
+    begin
+        return "fast.record:" + str.number((*c)[3]) + ":" + str.number(v)
+    end
+
+    // The record variable of an access, or -1. Accesses: (*a)[i].f (a: type 6), (*p).f and p.f (p: type 7).
+    fn accessVariable(source: string, pool: *[12582912]int, c: *[65536]int, id: int): int
+    begin
+        if id < 0 { return -1 }
+        var kind: int := ast.read(pool, id, 0)
+        if kind = ast.memberKind() {
+            var base: int := ast.read(pool, id, 3)
+            if base < 0 { return -1 }
+            if ast.read(pool, base, 0) = ast.indexKind() {
+                var star: int := ast.read(pool, base, 3)
+                if star < 0 || ast.read(pool, star, 0) != ast.unaryKind() || ast.read(pool, star, 10) != 42 { return -1 }
+                var v: int := variableOf(source, pool, c, ast.read(pool, star, 3))
+                if v >= 0 && (*c)[entry(v, 1)] = 6 { return v }
+                return -1
+            }
+            if ast.read(pool, base, 0) = ast.unaryKind() && ast.read(pool, base, 10) = 42 {
+                var pointed: int := variableOf(source, pool, c, ast.read(pool, base, 3))
+                if pointed >= 0 && (*c)[entry(pointed, 1)] = 7 { return pointed }
+            }
+            return -1
+        }
+        if kind = ast.nameKind() {
+            var full: string := text(source, pool, id)
+            var dot: int := str.find(full, ".")
+            if dot <= 0 || str.find(str.slice(full, dot + 1, str.length(full)), ".") >= 0 { return -1 }
+            var binding: int := ast.read(pool, id, 11)
+            if binding = -1 { return -1 }
+            var root: int := findVariable(c, binding)
+            if root >= 0 && (*c)[entry(root, 1)] = 7 { return root }
+        }
+        return -1
+    end
+
+    fn isRecordAccess(source: string, pool: *[12582912]int, c: *[65536]int, id: int): int
+    begin
+        if accessVariable(source, pool, c, id) >= 0 { return 1 }
+        return 0
+    end
+
+    // The index expression of (*a)[i].f, or -1.
+    fn accessIndex(source: string, pool: *[12582912]int, c: *[65536]int, id: int): int
+    begin
+        if ast.read(pool, id, 0) != ast.memberKind() { return -1 }
+        var base: int := ast.read(pool, id, 3)
+        if ast.read(pool, base, 0) != ast.indexKind() { return -1 }
+        return ast.read(pool, base, 4)
+    end
+
+    fn accessField(source: string, pool: *[12582912]int, id: int): string
+    begin
+        if ast.read(pool, id, 0) = ast.memberKind() { return str.slice(source, ast.read(pool, id, 7), ast.read(pool, id, 8)) }
+        var full: string := text(source, pool, id)
+        return str.slice(full, str.find(full, ".") + 1, str.length(full))
+    end
+
+    fn accessRecord(c: *[65536]int, v: int): string
+    begin
+        return memo.get(recordKey(c, v))
+    end
+
+    // 1 int or pointer field, 2 flt field, 0 not a one-word field.
+    fn fieldClass(source: string, pool: *[12582912]int, c: *[65536]int, id: int): int
+    begin
+        var v: int := accessVariable(source, pool, c, id)
+        if v < 0 { return 0 }
+        var record: string := accessRecord(c, v)
+        var field: string := accessField(source, pool, id)
+        var type: string := trimmed(codegen.recordFieldType(source, record, field))
+        if str.length(type) = 0 || codegen.recordFieldOffset(source, record, field) < 0 { return 0 }
+        if type = "flt" { return 2 }
+        if type = "int" { return 1 }
+        if str.char(type, 0) = 42 && codegen.typeWords(source, type) = 1 { return 1 }
+        return 0
+    end
+
+    // Address of a field as "code#[operand]" (like elementAddress); scratch is an integer register it may use.
+    fn fieldAddress(source: string, pool: *[12582912]int, c: *[65536]int, id: int, scratch: string): string
+    begin
+        var v: int := accessVariable(source, pool, c, id)
+        var record: string := accessRecord(c, v)
+        var offset: int := codegen.recordFieldOffset(source, record, accessField(source, pool, id))
+        var code: string := ""
+        var baseRegister: string := ""
+        if inRegister(c, v) = 1 { baseRegister := regName((*c)[entry(v, 4)]) }
+        var position: int := accessIndex(source, pool, c, id)
+        if position < 0 {
+            if str.length(baseRegister) = 0 {
+                code := " mov " + scratch + ", " + location(c, v) + "\n"
+                baseRegister := scratch
+            }
+            return code + "#[" + baseRegister + "+" + token.number(offset) + "]"
+        }
+        var size: int := codegen.recordWordCount(source, record) * 8
+        var capacity: int := (*c)[entry(v, 2)]
+        var constant: [2]int := literalValue(source, pool, position)
+        if constant[0] = 1 && constant[1] >= 0 && constant[1] < capacity {
+            if str.length(baseRegister) = 0 {
+                code := " mov " + scratch + ", " + location(c, v) + "\n"
+                baseRegister := scratch
+            }
+            return code + "#[" + baseRegister + "+" + token.number(constant[1] * size + offset) + "]"
+        }
+        var indexRegister: string := registerVariable(source, pool, c, position)
+        if str.length(indexRegister) = 0 {
+            code := integer(source, pool, c, position, scratch)
+            indexRegister := scratch
+        }
+        var indexVariable: int := -1
+        if ast.read(pool, position, 0) = ast.nameKind() && indexRegister != scratch { indexVariable := variableOf(source, pool, c, position) }
+        if indexVariable < 0 || checked(c, v, indexVariable) = 0 {
+            code := code + " cmp " + indexRegister + ", " + token.number(capacity) + "\n jae .LxeArrayIndexFail\n"
+            if indexVariable >= 0 { remember(c, v, indexVariable) }
+        }
+        code := code + " imul " + scratch + ", " + indexRegister + ", " + token.number(size) + "\n"
+        if str.length(baseRegister) = 0 {
+            code := code + " mov rax, " + location(c, v) + "\n"
+            baseRegister := "rax"
+        }
+        return code + "#[" + baseRegister + "+" + scratch + "+" + token.number(offset) + "]"
+    end
+
+    fn assignField(source: string, pool: *[12582912]int, c: *[65536]int, target: int, value: int): string
+    begin
+        if containsCall(pool, accessIndex(source, pool, c, target)) = 1 { return fail(c) }
+        if fieldClass(source, pool, c, target) = 2 {
+            var floating: string := takeFloat(c)
+            var addressTemp: string := takeTemp(c)
+            if (*c)[2] != 0 { return "" }
+            var code: string := float(source, pool, c, value, floating)
+            var combined: string := fieldAddress(source, pool, c, target, addressTemp)
+            dropTemp(c, addressTemp)
+            dropFloat(c, floating)
+            return code + codePart(combined) + " movsd qword ptr " + addressPart(combined) + ", " + floating + "\n"
+        }
+        var valueTemp: string := takeTemp(c)
+        if (*c)[2] != 0 { return "" }
+        var code: string := integer(source, pool, c, value, valueTemp)
+        var addressTemp: string := takeTemp(c)
+        if (*c)[2] != 0 { return "" }
+        var combined: string := fieldAddress(source, pool, c, target, addressTemp)
+        dropTemp(c, addressTemp)
+        dropTemp(c, valueTemp)
+        return code + codePart(combined) + " mov qword ptr " + addressPart(combined) + ", " + valueTemp + "\n"
+    end
+
+    fn isStringLiteral(pool: *[12582912]int, id: int): int
+    begin
+        if id >= 0 && ast.read(pool, id, 0) = ast.literalKind() && ast.read(pool, id, 10) = token.stringKind() { return 1 }
+        return 0
+    end
+
+    // Prints one writeln/write argument (a string literal, an int or a flt) through the runtime, keeping the
+    // registers that are live across the call the same way callCode does.
+    fn printCode(source: string, pool: *[12582912]int, c: *[65536]int, value: int, newline: int): string
+    begin
+        if (*c)[2] != 0 { return "" }
+        var saved: [16]int
+        var savedCount: int := 0
+        var code: int := 5
+        var alive: int := liveAt(c, ast.read(pool, value, 1))
+        while code < 11 {
+            if ((((*c)[11] & alive) | (*c)[17]) & bit(code)) != 0 {
+                saved[savedCount] := code
+                savedCount := savedCount + 1
+            }
+            code := code + 1
+        }
+        var floatMask: int := ((*c)[12] & alive) | (*c)[19]
+        var floatCount: int := 0
+        var xmm: int := 1
+        while xmm < 16 {
+            if (floatMask & bit(xmm)) != 0 { floatCount := floatCount + 1 }
+            xmm := xmm + 1
+        }
+        var output: string := str.builder("")
+        var index: int := 0
+        while index < savedCount {
+            output := str.append(output, " push " + regName(saved[index]) + "\n")
+            index := index + 1
+        }
+        (*c)[9] := (*c)[9] + savedCount * 8
+        if floatCount > 0 {
+            output := str.append(output, " sub rsp, " + token.number(floatCount * 8) + "\n")
+            var slot: int := 0
+            xmm := 1
+            while xmm < 16 {
+                if (floatMask & bit(xmm)) != 0 {
+                    output := str.append(output, " movsd qword ptr [rsp+" + token.number(slot * 8) + "], xmm" + token.number(xmm) + "\n")
+                    slot := slot + 1
+                }
+                xmm := xmm + 1
+            }
+            (*c)[9] := (*c)[9] + floatCount * 8
+        }
+        var padding: int := 0
+        if (*c)[9] % 16 != 0 {
+            padding := 8
+            output := str.append(output, " sub rsp, 8\n")
+            (*c)[9] := (*c)[9] + 8
+        }
+        var savedTemps: int := (*c)[7]
+        var savedFloats: int := (*c)[8]
+        var savedLive: int := (*c)[17]
+        var savedLiveFloats: int := (*c)[19]
+        (*c)[7] := (*c)[7] & 31
+        (*c)[8] := 0
+        (*c)[17] := 0
+        (*c)[19] := 0
+        var routine: string := "xe.print.string"
+        if isStringLiteral(pool, value) = 1 { output := str.append(output, " lea rdi, [rip+.Lstr" + token.number(ast.read(pool, value, 1)) + "]\n") }
+        if isFloatFormat(source, pool, value) = 1 {
+            var shownValue: string := takeFloat(c)
+            output := str.append(output, float(source, pool, c, argumentAt(pool, value, 0), shownValue))
+            var places: string := takeTemp(c)
+            output := str.append(output, integer(source, pool, c, argumentAt(pool, value, 1), places))
+            if shownValue != "xmm0" { output := str.append(output, " movapd xmm0, " + shownValue + "\n") }
+            output := str.append(output, " mov rdi, " + places + "\n call xe.float.format\n mov rdi, rax\n")
+            dropTemp(c, places)
+            dropFloat(c, shownValue)
+        }
+        if isStringLiteral(pool, value) = 0 && isFloatFormat(source, pool, value) = 0 && isStringExpression(source, pool, c, value) = 1 {
+            var shownText: string := takeTemp(c)
+            output := str.append(output, integer(source, pool, c, value, shownText))
+            if shownText != "rdi" { output := str.append(output, " mov rdi, " + shownText + "\n") }
+            dropTemp(c, shownText)
+        }
+        if isStringLiteral(pool, value) = 0 && isFloatFormat(source, pool, value) = 0 && isStringExpression(source, pool, c, value) = 0 {
+            if classOf(source, pool, c, value) = 2 {
+                var floating: string := takeFloat(c)
+                output := str.append(output, float(source, pool, c, value, floating))
+                if floating != "xmm0" { output := str.append(output, " movapd xmm0, " + floating + "\n") }
+                dropFloat(c, floating)
+                output := str.append(output, " mov edi, 15\n")
+                routine := runtime.floatPrintName()
+            }
+            else {
+                var temp: string := takeTemp(c)
+                output := str.append(output, integer(source, pool, c, value, temp))
+                if temp != "rdi" { output := str.append(output, " mov rdi, " + temp + "\n") }
+                dropTemp(c, temp)
+                routine := runtime.intPrintName()
+            }
+        }
+        output := str.append(output, " mov esi, " + token.number(newline) + "\n call " + routine + "\n")
+        (*c)[7] := savedTemps
+        (*c)[8] := savedFloats
+        (*c)[17] := savedLive
+        (*c)[19] := savedLiveFloats
+        if padding > 0 {
+            output := str.append(output, " add rsp, 8\n")
+            (*c)[9] := (*c)[9] - 8
+        }
+        if floatCount > 0 {
+            var slot: int := 0
+            xmm := 1
+            while xmm < 16 {
+                if (floatMask & bit(xmm)) != 0 {
+                    output := str.append(output, " movsd xmm" + token.number(xmm) + ", qword ptr [rsp+" + token.number(slot * 8) + "]\n")
+                    slot := slot + 1
+                }
+                xmm := xmm + 1
+            }
+            output := str.append(output, " add rsp, " + token.number(floatCount * 8) + "\n")
+            (*c)[9] := (*c)[9] - floatCount * 8
+        }
+        index := savedCount - 1
+        while index >= 0 {
+            output := str.append(output, " pop " + regName(saved[index]) + "\n")
+            index := index - 1
+        }
+        (*c)[9] := (*c)[9] - savedCount * 8
         return output
     end
 
@@ -1968,8 +2968,10 @@ begin
         while index < parameters {
             var raw: string := codegen.functionParameterTypeAt(source, pool, functionId, index)
             var type: int := typeCode(raw)
+            if type = 0 { type := recordType(source, raw) }
             if type = 0 { fail(c) }
-            addVariable(c, -2 - index, type, typeCapacity(raw), index)
+            var made: int := addVariable(c, -2 - index, type, typeCapacity(raw), index)
+            if type >= 6 { memo.put(recordKey(c, made), recordName(raw)) }
             if type = 2 { floats := floats + 1 } else { integers := integers + 1 }
             index := index + 1
         }
@@ -1984,7 +2986,12 @@ begin
             var accumulator: int := addVariable(c, -999, 1, 0, -1)
             (*c)[entry(accumulator, 3)] := 1000000
             (*c)[18] := 1
+            // a leading guard "if cond { ... }" (no else, no calls in cond) is tested again at each tail call, so the
+            // loop jumps straight past it while cond is false (one taken branch per iteration instead of two)
+            var guard: int := ast.read(pool, functionId, 6)
+            if guard >= 0 && ast.read(pool, guard, 0) = ast.branchKind() && ast.read(pool, guard, 4) < 0 && containsCall(pool, ast.read(pool, guard, 3)) = 0 { (*c)[90] := guard + 1 }
         }
+        liveRanges(c)
         var integerLimit: int := 10
         var floatLimit: int := 8
         var body: string := ""
@@ -2083,7 +3090,8 @@ begin
             var accumulator: int := findVariable(c, -999)
             output := str.append(output, " xor " + low32(location(c, accumulator)) + ", " + low32(location(c, accumulator)) + "\n.Lq" + token.number(functionId) + "_top:\n")
         }
-        output := str.append(output, body)
+        // every return jumps to the shared epilogue; a copy of it (a few restores, leave, ret) is cheaper than the jump
+        output := str.append(output, replaceAll(body, " jmp .Lq" + token.number(functionId) + "_ret\n", restores + " leave\n ret\n"))
         if (*c)[10] = 2 { output := str.append(output, " xorpd xmm0, xmm0\n") }
         else {
             if (*c)[18] = 1 { output := str.append(output, " mov rax, " + location(c, findVariable(c, -999)) + "\n") }

@@ -45,10 +45,13 @@ begin
     failed := failed + expect("huffman", bytes.len(coded) < str.length(text) && bytes.to_string(huffman.decode(coded)) = text)
     var single: *bytes.Buffer := huffman.encode(bytes.from_string("aaaa"))
     failed := failed + expect("huffman single symbol", bytes.to_string(huffman.decode(single)) = "aaaa")
-    subprocess.shell("printf 'hello gzip world, hello gzip world, hello gzip!' | gzip -9 -c > /tmp/xe-inflate-test.gz")
-    failed := failed + expect("inflate gzip", inflate.gzip_file("/tmp/xe-inflate-test.gz") = "hello gzip world, hello gzip world, hello gzip!")
-    subprocess.shell("head -c 20000 /dev/urandom | base64 > /tmp/xe-inflate-big.txt && gzip -c /tmp/xe-inflate-big.txt > /tmp/xe-inflate-big.gz")
-    failed := failed + expect("inflate dynamic", inflate.gzip_file("/tmp/xe-inflate-big.gz") = file.read("/tmp/xe-inflate-big.txt"))
+    // per-process file names, so test runs at the same time do not overwrite each other's files
+    var scratch: string := "/tmp/xe-inflate-" + str.number(syscall.invoke3(39, 0, 0, 0))
+    subprocess.shell("printf 'hello gzip world, hello gzip world, hello gzip!' | gzip -9 -c > " + scratch + "-test.gz")
+    failed := failed + expect("inflate gzip", inflate.gzip_file(scratch + "-test.gz") = "hello gzip world, hello gzip world, hello gzip!")
+    subprocess.shell("head -c 20000 /dev/urandom | base64 > " + scratch + "-big.txt && gzip -c " + scratch + "-big.txt > " + scratch + "-big.gz")
+    failed := failed + expect("inflate dynamic", inflate.gzip_file(scratch + "-big.gz") = file.read(scratch + "-big.txt"))
+    subprocess.shell("rm -f " + scratch + "-test.gz " + scratch + "-big.txt " + scratch + "-big.gz")
     if failed = 0 { writeln("data ok") }
     return failed
 end

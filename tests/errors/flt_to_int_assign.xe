@@ -1,0 +1,7 @@
+// expect: 'a' has type 'int', but the value has type 'flt'; convert it with flt.
+fn main(): int
+begin
+    var f: flt := 1.5
+    var a: int := f
+    return a
+end

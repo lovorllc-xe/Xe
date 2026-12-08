@@ -1,0 +1,5 @@
+// expect: undefined name 'missing'
+fn main(): int
+begin
+    return missing + 1
+end

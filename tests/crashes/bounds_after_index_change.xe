@@ -1,0 +1,15 @@
+// expect: array index out of bounds
+fn run(a: *[5]int, i: int): int
+begin
+    var t: int := (*a)[i]
+    i := i + 5
+    t := t + (*a)[i]
+    return t
+end
+
+fn main(): int
+begin
+    var a: *[5]int := alloc(40)
+    writeln(run(a, 2))
+    return 0
+end

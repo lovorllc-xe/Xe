@@ -1,0 +1,171 @@
+// HTTP/1.1 against a local server: methods, status codes, headers, query decoding, large bodies, many sequential
+// requests and several client threads at once. The server runs in a thread until a client asks for /quit.
+uses http
+uses httpserver
+uses strings
+uses strmap
+
+global failures: int := 0
+global checks: int := 0
+global base: string := ""
+
+fn expect(name: string, ok: int)
+begin
+    checks := checks + 1
+    if ok = 0 {
+        writeln("FAIL ", name)
+        failures := failures + 1
+    }
+end
+
+fn digits(text: string): int
+begin
+    var value: int := 0
+    for i := 0 to str.length(text) - 1 { value := value * 10 + str.char(text, i) - 48 }
+    return value
+end
+
+fn serve(argument: *void): int
+begin
+    var server: int := cast.addr(argument)
+    var served: int := 0
+    var running: int := 1
+    while running = 1 {
+        var req: *httpserver.Request := httpserver.next(server)
+        if req.valid = 1 {
+            served := served + 1
+            var path: string := req.path
+            if path = "/quit" {
+                httpserver.text(req, "bye")
+                running := 0
+            }
+            else if path = "/hello" { httpserver.text(req, "hello " + httpserver.param(req, "name")) }
+            else if path = "/echo" { httpserver.text(req, req.method + " " + str.number(str.length(req.body)) + " " + req.body) }
+            else if strings.starts_with(path, "/status/") = 1 { httpserver.respond(req, digits(str.slice(path, 8, str.length(path))), "text/plain", "status") }
+            else if path = "/header" { httpserver.text(req, httpserver.header(req, httpserver.param(req, "name"))) }
+            else if path = "/redirect" { httpserver.redirect(req, "/hello?name=again") }
+            else if path = "/big" { httpserver.text(req, strings.repeat("0123456789", digits(httpserver.param(req, "tens")))) }
+            else if path = "/json" { httpserver.json(req, "{\"ok\":true}") }
+            else if path = "/query" { httpserver.text(req, httpserver.param(req, "a") + "|" + httpserver.param(req, "b") + "|" + httpserver.param(req, "missing")) }
+            else if path = "/custom" { httpserver.respond_headers(req, 200, "text/plain", "X-Answer: 42\r\n", "custom") }
+            else if path = "/count" { httpserver.text(req, str.number(served)) }
+            else if path = "/path with space" { httpserver.text(req, "decoded") }
+            else { httpserver.not_found(req) }
+        }
+    }
+    return served
+end
+
+fn client(argument: *void): int
+begin
+    var id: int := cast.addr(argument)
+    var good: int := 0
+    for i := 1 to 25 {
+        var name: string := "t" + str.number(id) + "r" + str.number(i)
+        var r: *http.Response := http.get(base + "/hello?name=" + name)
+        if r.status = 200 && r.body = "hello " + name { good := good + 1 }
+    }
+    return good
+end
+
+fn main(): int
+begin
+    var server: int := httpserver.listen(0)
+    var port: int := httpserver.port(server)
+    expect("listen on a free port", server >= 0 && port > 0)
+    base := "http://127.0.0.1:" + str.number(port)
+    var worker: int := thread.start(&serve, cast.ptr(server))
+
+    // methods
+    var r: *http.Response := http.get(base + "/hello?name=xe")
+    expect("get", r.status = 200 && r.body = "hello xe" && http.ok(r) = 1)
+    expect("reason phrase", r.reason = "OK")
+    expect("content type", strings.starts_with(http.header(r, "Content-Type"), "text/plain") = 1)
+    expect("header names ignore case", http.header(r, "content-length") = "8" && http.header(r, "CONTENT-LENGTH") = "8")
+    r := http.post(base + "/echo", "text/plain", "12345")
+    expect("post", r.body = "POST 5 12345")
+    r := http.request("PUT", base + "/echo", "", "put body")
+    expect("put", r.body = "PUT 8 put body")
+    r := http.request("DELETE", base + "/echo", "", "")
+    expect("delete", r.body = "DELETE 0 ")
+    r := http.request("PATCH", base + "/echo", "Content-Type: application/json\r\n", "{\"a\":1}")
+    expect("patch", r.body = "PATCH 7 {\"a\":1}")
+    r := http.request("HEAD", base + "/hello", "", "")
+    expect("head has no body", r.status = 200 && str.length(r.body) = 0)
+    r := http.post(base + "/echo", "text/plain", "")
+    expect("empty post", r.body = "POST 0 ")
+
+    // status codes
+    r := http.get(base + "/status/201")
+    expect("201", r.status = 201 && r.reason = "Created" && http.ok(r) = 1)
+    r := http.get(base + "/status/204")
+    expect("204 without body", r.status = 204 && str.length(r.body) = 0)
+    r := http.get(base + "/status/400")
+    expect("400", r.status = 400 && http.ok(r) = 0)
+    r := http.get(base + "/status/500")
+    expect("500", r.status = 500 && http.ok(r) = 0)
+    r := http.get(base + "/nothing/here")
+    expect("404", r.status = 404)
+    r := http.get(base + "/redirect")
+    expect("redirect", (r.status = 302 || r.status = 301) && http.header(r, "location") = "/hello?name=again")
+    expect("status text", http.status_text(404) = "Not Found" && http.status_text(200) = "OK")
+
+    // headers and query strings
+    r := http.request("GET", base + "/header?name=x-token", "X-Token: secret-123\r\n", "")
+    expect("request header reaches the server", r.body = "secret-123")
+    r := http.request("GET", base + "/header?name=user-agent", "", "")
+    expect("user agent", strings.starts_with(r.body, "xe-http/") = 1)
+    r := http.get(base + "/custom")
+    expect("extra response header", http.header(r, "x-answer") = "42" && r.body = "custom")
+    r := http.get(base + "/json")
+    expect("json response", r.body = "{\"ok\":true}" && strings.starts_with(http.header(r, "content-type"), "application/json") = 1)
+    r := http.get(base + "/query?a=1&b=two")
+    expect("query parameters", r.body = "1|two|")
+    r := http.get(base + "/hello?name=xe%20lang%21")
+    expect("percent decoding", r.body = "hello xe lang!")
+    r := http.get(base + "/path%20with%20space")
+    expect("decoded path", r.body = "decoded")
+
+    // bodies
+    r := http.get(base + "/big?tens=100000")
+    expect("1 MB response", r.status = 200 && str.length(r.body) = 1000000 && str.slice(r.body, 999990, 1000000) = "0123456789")
+    var upload: string := strings.repeat("abcdefghij", 100000)
+    r := http.post(base + "/echo", "application/octet-stream", upload)
+    expect("1 MB upload", str.length(r.body) = 1000000 + 13 && strings.starts_with(r.body, "POST 1000000 abcdefghij") = 1)
+    r := http.post(base + "/echo", "text/plain", "line one\r\nline two\r\n\r\nafter blank")
+    expect("body with blank lines", r.body = "POST 33 line one\r\nline two\r\n\r\nafter blank")
+    r := http.post(base + "/echo", "text/plain; charset=utf-8", "čćžšđ €")
+    expect("utf-8 body", r.body = "POST 14 čćžšđ €")
+
+    // many sequential requests on fresh connections
+    var good: int := 0
+    for i := 1 to 100 {
+        r := http.get(base + "/hello?name=" + str.number(i))
+        if r.status = 200 && r.body = "hello " + str.number(i) { good := good + 1 }
+    }
+    expect("100 sequential requests", good = 100)
+
+    // four client threads at once
+    var clients: [4]int
+    for i := 0 to 3 { clients[i] := thread.start(&client, cast.ptr(i)) }
+    var together: int := 0
+    for i := 0 to 3 { together := together + thread.join(clients[i]) }
+    expect("4 client threads x 25 requests", together = 100)
+    r := http.get(base + "/count")
+    expect("server counted every request", digits(r.body) = 225)
+
+    // errors
+    r := http.get("http://127.0.0.1:1/")
+    expect("connection refused", r.status = 0 && strings.contains(r.error, "cannot connect") = 1)
+    r := http.get("https://127.0.0.1:1/")
+    expect("https needs the https library", r.status = 0 && strings.contains(r.error, "https") = 1)
+    r := http.get("http://no-such-host.invalid/")
+    expect("unknown host", r.status = 0 && str.length(r.error) > 0)
+
+    r := http.get(base + "/quit")
+    expect("quit", r.body = "bye")
+    expect("server thread result", thread.join(worker) = 226)
+    httpserver.close(server)
+    writeln(checks - failures, "/", checks, " http checks passed")
+    return failures
+end

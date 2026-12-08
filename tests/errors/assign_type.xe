@@ -1,0 +1,7 @@
+// expect: the target has type 'int', but the value has type 'string'
+fn main(): int
+begin
+    var a: int := 0
+    a := "x"
+    return a
+end

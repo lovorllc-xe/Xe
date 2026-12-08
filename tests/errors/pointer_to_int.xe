@@ -1,0 +1,7 @@
+// expect: 'a' has type 'int', but the value has type '*int'
+fn main(): int
+begin
+    var p: *int := alloc(8)
+    var a: int := p
+    return a
+end

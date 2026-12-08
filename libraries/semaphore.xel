@@ -1,14 +1,21 @@
-// semaphore: counting semaphores built on futexes.
+// semaphore: counting semaphores built on futexes (release enters the kernel only when a thread is waiting).
 uses futex
 uses atomic
 
 module semaphore
 begin
+    // [0] count, [8] number of waiting threads
     fn new(count: int): *void
     begin
-        var s: *void := alloc(8)
+        var s: *void := alloc(16)
         atomic.store(s, count)
+        atomic.store(waiters(s), 0)
         return s
+    end
+
+    fn waiters(s: *void): *void
+    begin
+        return cast.ptr(cast.addr(s) + 8)
     end
 
     fn acquire(s: *void)
@@ -19,7 +26,11 @@ begin
             if current > 0 {
                 if atomic.compare_exchange(s, current, current - 1) = 1 { waiting := 0 }
             }
-            else { futex.wait(s, 0) }
+            else {
+                atomic.add(waiters(s), 1)
+                if atomic.load(s) <= 0 { futex.wait(s, 0) }
+                atomic.add(waiters(s), -1)
+            }
         }
     end
 
@@ -36,7 +47,7 @@ begin
     fn release(s: *void)
     begin
         atomic.add(s, 1)
-        futex.wake(s, 1)
+        if atomic.load(waiters(s)) > 0 { futex.wake(s, 1) }
     end
 
     fn available(s: *void): int

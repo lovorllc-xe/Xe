@@ -61,7 +61,78 @@ begin
         return ""
     end
 
+    // What variableValueScan returns, from one lexer pass per program (cached) instead of a scan per call. For each
+    // name the pass keeps the events the scan would act on ("scan position|value;"): an int declaration with a
+    // literal, then the literal assignments after one. The answer is the value of the last event at or before 'before'.
     fn variableValue(source: string, wanted: string, before: int): string
+    begin
+        var prefix: string := "#vv" + str.number(str.length(source)) + ":"
+        if memo.has(prefix) = 0 {
+            variableEvents(source, prefix)
+            if memo.has(prefix) = 0 { return variableValueScan(source, wanted, before) }
+        }
+        var events: string := memo.get(prefix + wanted)
+        var result: string := ""
+        var index: int := 0
+        var size: int := str.length(events)
+        while index < size {
+            var position: int := 0
+            while str.char(events, index) != 124 {
+                position := position * 10 + str.char(events, index) - 48
+                index := index + 1
+            }
+            if position > before { return result }
+            var start: int := index + 1
+            index := start
+            while str.char(events, index) != 59 { index := index + 1 }
+            result := str.slice(events, start, index)
+            index := index + 1
+        }
+        return result
+    end
+
+    // Fills the cache variableValue reads; the key 'prefix' itself is set last, so it is missing if the cache filled up.
+    fn variableEvents(source: string, prefix: string)
+    begin
+        var position: int := 0
+        var line: int := 1
+        var size: int := str.length(source)
+        while position <= size {
+            var item: [4]int := lexer.scan(source, position, line)
+            if item[0] = token.endKind() { position := size + 1 }
+            else {
+                if item[0] = token.nameKind() {
+                    var word: string := str.slice(source, item[1], item[2])
+                    if word = "var" {
+                        var name: [4]int := parser.significant(source, item[2], item[3])
+                        var colon: [4]int := parser.significant(source, name[2], name[3])
+                        var kind: [4]int := parser.significant(source, colon[2], colon[3])
+                        var equal: [4]int := parser.significant(source, kind[2], kind[3])
+                        var value: [4]int := parser.significant(source, equal[2], equal[3])
+                        var initial: string := integerLiteral(source, value)
+                        if colon[0] = 58 && str.slice(source, kind[1], kind[2]) = "int" && equal[0] = token.assignKind() && str.length(initial) > 0 {
+                            var key: string := prefix + str.slice(source, name[1], name[2])
+                            memo.put(key, memo.get(key) + str.number(position) + "|" + initial + ";")
+                        }
+                    }
+                    else {
+                        var key: string := prefix + word
+                        if memo.has(key) = 1 {
+                            var equal: [4]int := parser.significant(source, item[2], item[3])
+                            var value: [4]int := parser.significant(source, equal[2], equal[3])
+                            var update: string := integerLiteral(source, value)
+                            if equal[0] = token.assignKind() && str.length(update) > 0 { memo.put(key, memo.get(key) + str.number(position) + "|" + update + ";") }
+                        }
+                    }
+                }
+                position := item[2]
+                line := item[3]
+            }
+        }
+        memo.put(prefix, "1")
+    end
+
+    fn variableValueScan(source: string, wanted: string, before: int): string
     begin
         var position: int := 0
         var line: int := 1
@@ -839,6 +910,43 @@ begin
         return moduleAt(source, declaration) = str.slice(record, 0, dot)
     end
 
+    // Where every "type" declaration starts: one lexer pass per program (cached), so record lookups visit only
+    // the declarations. Entries "position*1048576+line;" (positions below 2^43, lines below 2^20).
+    fn typeDeclarations(source: string): string
+    begin
+        var key: string := "#types" + str.number(str.length(source))
+        if memo.has(key) = 1 { return memo.get(key) }
+        var list: string := str.builder("")
+        var position: int := 0
+        var line: int := 1
+        var size: int := str.length(source)
+        while position <= size {
+            var item: [4]int := lexer.scan(source, position, line)
+            if item[0] = token.endKind() { position := size + 1 }
+            else {
+                if item[0] = token.nameKind() && item[2] - item[1] = 4 && str.slice(source, item[1], item[2]) = "type" { list := str.append(list, token.number(item[1] * 1048576 + item[3]) + ";") }
+                position := item[2]
+                line := item[3]
+            }
+        }
+        return memo.put(key, list)
+    end
+
+    // The entry at cursor and the cursor after it.
+    fn typeDeclarationAt(list: string, cursor: int): [2]int
+    begin
+        var result: [2]int
+        var value: int := 0
+        var index: int := cursor
+        while index < str.length(list) && str.char(list, index) != 59 {
+            value := value * 10 + str.char(list, index) - 48
+            index := index + 1
+        }
+        result[0] := value
+        result[1] := index + 1
+        return result
+    end
+
     fn recordFieldType(source: string, record: string, wanted: string): string
     begin
         var key: string := "F" + record + "|" + wanted
@@ -848,12 +956,13 @@ begin
 
     fn recordFieldTypeSlow(source: string, record: string, wanted: string): string
     begin
-        var position: int := 0
-        var line: int := 1
-        while position <= str.length(source) {
-            var item: [4]int := lexer.scan(source, position, line)
-            if item[0] = token.endKind() { return "" }
-            if item[0] = token.nameKind() && str.slice(source, item[1], item[2]) = "type" {
+        var declarations: string := typeDeclarations(source)
+        var cursor: int := 0
+        while cursor < str.length(declarations) {
+            var entry: [2]int := typeDeclarationAt(declarations, cursor)
+            cursor := entry[1]
+            var item: [4]int := lexer.scan(source, entry[0] / 1048576, entry[0] % 1048576)
+            if item[0] = token.nameKind() {
                 var name: [4]int := lexer.scan(source, item[2], item[3])
                 var colon: [4]int := lexer.scan(source, name[2], name[3])
                 var marker: [4]int := lexer.scan(source, colon[2], colon[3])
@@ -874,8 +983,6 @@ begin
                     }
                 }
             }
-            position := item[2]
-            line := item[3]
         }
         return ""
     end
@@ -889,12 +996,13 @@ begin
 
     fn recordFieldOffsetSlow(source: string, record: string, wanted: string): int
     begin
-        var position: int := 0
-        var line: int := 1
-        while position <= str.length(source) {
-            var item: [4]int := lexer.scan(source, position, line)
-            if item[0] = token.endKind() { return -1 }
-            if item[0] = token.nameKind() && str.slice(source, item[1], item[2]) = "type" {
+        var declarations: string := typeDeclarations(source)
+        var cursor: int := 0
+        while cursor < str.length(declarations) {
+            var entry: [2]int := typeDeclarationAt(declarations, cursor)
+            cursor := entry[1]
+            var item: [4]int := lexer.scan(source, entry[0] / 1048576, entry[0] % 1048576)
+            if item[0] = token.nameKind() {
                 var name: [4]int := lexer.scan(source, item[2], item[3])
                 var colon: [4]int := lexer.scan(source, name[2], name[3])
                 var marker: [4]int := lexer.scan(source, colon[2], colon[3])
@@ -917,8 +1025,6 @@ begin
                     }
                 }
             }
-            position := item[2]
-            line := item[3]
         }
         return -1
     end
@@ -939,12 +1045,13 @@ begin
 
     fn recordWordCountSlow(source: string, record: string, depth: int): int
     begin
-        var position: int := 0
-        var line: int := 1
-        while position <= str.length(source) {
-            var item: [4]int := lexer.scan(source, position, line)
-            if item[0] = token.endKind() { return -1 }
-            if item[0] = token.nameKind() && str.slice(source, item[1], item[2]) = "type" {
+        var declarations: string := typeDeclarations(source)
+        var cursor: int := 0
+        while cursor < str.length(declarations) {
+            var entry: [2]int := typeDeclarationAt(declarations, cursor)
+            cursor := entry[1]
+            var item: [4]int := lexer.scan(source, entry[0] / 1048576, entry[0] % 1048576)
+            if item[0] = token.nameKind() {
                 var name: [4]int := lexer.scan(source, item[2], item[3])
                 var colon: [4]int := lexer.scan(source, name[2], name[3])
                 var marker: [4]int := lexer.scan(source, colon[2], colon[3])
@@ -974,8 +1081,6 @@ begin
                     return words
                 }
             }
-            position := item[2]
-            line := item[3]
         }
         return -1
     end
@@ -1765,7 +1870,7 @@ begin
                 return index + address
             }
             if arrayIndexIsProvenInBounds(source, pool, functionId, id, ast.read(pool, id, 4), capacity) = 1 { return index + address }
-            return index + " cmp rax, " + token.number(capacity) + "\n jae .LxeArrayIndexFail\n" + address
+            return index + boundsCheck(capacity) + address
         }
         var base: string := arrayAddress(source, pool, functionId, baseId)
         if str.length(base) = 0 { return "" }
@@ -1773,7 +1878,7 @@ begin
         var throughPointer: int := 0
         if baseId >= 0 && ast.read(pool, baseId, 0) = ast.unaryKind() && ast.read(pool, baseId, 10) = 42 { throughPointer := 1 }
         if capacity > 0 && throughPointer = 1 {
-            indexCheck := " cmp rax, " + token.number(capacity) + "\n jae .LxeArrayIndexFail\n"
+            indexCheck := boundsCheck(capacity)
             if arrayIndexIsProvenInBounds(source, pool, functionId, id, ast.read(pool, id, 4), capacity) = 1 { indexCheck := "" }
         }
         if capacity > 0 && throughPointer = 0 {
@@ -1787,6 +1892,13 @@ begin
             return index + indexCheck + " imul rax, " + token.number(width) + "\n add rax, " + baseOperand + "\n"
         }
         return base + " sub rsp, 16\n mov qword ptr [rsp], rax\n" + index + indexCheck + " imul rax, " + token.number(width) + "\n mov rcx, rax\n mov rax, qword ptr [rsp]\n add rax, rcx\n add rsp, 16\n"
+    end
+
+    // index (in rax) < capacity, or the out-of-bounds exit; capacities beyond a 32-bit immediate go through rdx
+    fn boundsCheck(capacity: int): string
+    begin
+        if capacity > 2147483647 { return " mov rdx, " + token.number(capacity) + "\n cmp rax, rdx\n jae .LxeArrayIndexFail\n" }
+        return " cmp rax, " + token.number(capacity) + "\n jae .LxeArrayIndexFail\n"
     end
 
     fn directLocalArrayAddress(source: string, pool: *[12582912]int, functionId: int, indexId: int, arrayOffset: int, width: int): string
@@ -2440,13 +2552,52 @@ begin
             var left: string := floatExpression(source, pool, functionId, ast.read(pool, id, 3))
             var right: string := floatExpression(source, pool, functionId, ast.read(pool, id, 4))
             if str.length(left) = 0 || str.length(right) = 0 { return "" }
-            var code: string := left + " sub rsp, 16\n movsd qword ptr [rsp], xmm0\n" + right + " movapd xmm1, xmm0\n movsd xmm0, qword ptr [rsp]\n add rsp, 16\n"
-            if operation = 43 { return code + " addsd xmm0, xmm1\n" }
-            if operation = 45 { return code + " subsd xmm0, xmm1\n" }
-            if operation = 42 { return code + " mulsd xmm0, xmm1\n" }
-            if operation = 47 { return code + " divsd xmm0, xmm1\n" }
+            var instruction: string := ""
+            if operation = 43 { instruction := "addsd" }
+            if operation = 45 { instruction := "subsd" }
+            if operation = 42 { instruction := "mulsd" }
+            if operation = 47 { instruction := "divsd" }
+            if str.length(instruction) > 0 {
+                var operand: string := singleFloatLoad(right)
+                if str.length(operand) > 0 { return left + " " + instruction + " xmm0, " + operand + "\n" }
+                return floatPair(left, right) + " " + instruction + " xmm0, xmm1\n"
+            }
         }
         return ""
+    end
+
+    // The memory operand of float code that is exactly one load "movsd xmm0, qword ptr [X]" (a local, a constant),
+    // or "".
+    fn singleFloatLoad(code: string): string
+    begin
+        var prefix: string := " movsd xmm0, qword ptr ["
+        var size: int := str.length(code)
+        if size <= str.length(prefix) + 2 || str.slice(code, 0, str.length(prefix)) != prefix { return "" }
+        if str.find(code, "\n") != size - 1 { return "" }
+        return str.slice(code, 12, size - 1)
+    end
+
+    // Float code that leaves the value of left in xmm0 and the value of right in xmm1. The left value waits in a
+    // register the right code does not use (when the right code makes no calls, which clobber every xmm register),
+    // otherwise on the stack.
+    fn floatPair(left: string, right: string): string
+    begin
+        var operand: string := singleFloatLoad(right)
+        if str.length(operand) > 0 { return left + " movsd xmm1, " + operand + "\n" }
+        if str.find(right, "call") < 0 {
+            var highest: int := 1
+            var candidate: int := 15
+            while candidate >= 2 && highest = 1 {
+                if str.find(right, "xmm" + token.number(candidate)) >= 0 { highest := candidate }
+                candidate := candidate - 1
+            }
+            if highest < 15 {
+                var keep: string := "xmm" + token.number(highest + 1)
+                if highest < 2 { keep := "xmm2" }
+                return left + " movapd " + keep + ", xmm0\n" + right + " movapd xmm1, xmm0\n movapd xmm0, " + keep + "\n"
+            }
+        }
+        return left + " sub rsp, 16\n movsd qword ptr [rsp], xmm0\n" + right + " movapd xmm1, xmm0\n movsd xmm0, qword ptr [rsp]\n add rsp, 16\n"
     end
 
     fn functionLabel(name: string): string
@@ -2475,7 +2626,8 @@ begin
 
     fn moduleTable(source: string): string
     begin
-        if memo.has("#modules") = 1 { return memo.get("#modules") }
+        var cacheKey: string := "#modules" + str.number(str.length(source))
+        if memo.has(cacheKey) = 1 { return memo.get(cacheKey) }
         var table: string := str.builder("")
         var pending: string := ""
         var current: string := ""
@@ -2522,7 +2674,7 @@ begin
             }
         }
         if moduleDepth >= 0 { table := str.append(table, current + "," + str.number(currentBegin) + "," + str.number(size + 1) + ";") }
-        return memo.put("#modules", table)
+        return memo.put(cacheKey, table)
     end
 
     fn moduleAt(source: string, finish: int): string
@@ -2726,6 +2878,11 @@ begin
         var candidate: int := ast.read(pool, functionId, 10)
         var currentName: string := str.slice(source, ast.read(pool, functionId, 3), ast.read(pool, functionId, 4))
         if functionModule(source, pool, functionId) + currentName = lookup { foundFunction := functionId }
+        // inside a module an unqualified name means the module's own function first (as the call itself does)
+        if foundFunction < 0 && str.length(module) > 0 && str.find(wanted, ".") < 0 {
+            var own: int := ownFunction(source, pool, functionId, module + wanted)
+            if own >= 0 { foundFunction := own }
+        }
         if foundFunction < 0 {
             while candidate >= 0 {
                 var candidateSimple: string := str.slice(source, ast.read(pool, candidate, 3), ast.read(pool, candidate, 4))
@@ -2775,10 +2932,26 @@ begin
         return memo.putNumber(key, functionNodeSlow(source, pool, functionId, wanted))
     end
 
+    // The function whose qualified name is `qualified` (module prefix included), or -1.
+    fn ownFunction(source: string, pool: *[12582912]int, functionId: int, qualified: string): int
+    begin
+        var candidate: int := ast.read(pool, functionId, 10)
+        while candidate >= 0 {
+            var candidateName: string := str.slice(source, ast.read(pool, candidate, 3), ast.read(pool, candidate, 4))
+            if simpleName(candidateName) = simpleName(qualified) && functionModule(source, pool, candidate) + candidateName = qualified { return candidate }
+            candidate := ast.read(pool, candidate, 5)
+        }
+        return -1
+    end
+
     fn functionNodeSlow(source: string, pool: *[12582912]int, functionId: int, wanted: string): int
     begin
         var lookup: string := wanted
         var module: string := functionModule(source, pool, functionId)
+        if str.length(module) > 0 && str.find(wanted, ".") < 0 {
+            var own: int := ownFunction(source, pool, functionId, module + wanted)
+            if own >= 0 { return own }
+        }
         var candidate: int := ast.read(pool, functionId, 10)
         var simpleMatch: int := -1
         while candidate >= 0 {
@@ -3166,7 +3339,8 @@ begin
         if name = "atomic.load" {
             var address: string := integerExpression(source, pool, functionId, first)
             if str.length(address) = 0 { return "" }
-            return address + " mov rax, qword ptr [rax]\n"
+            // "# acquire" is a comment to the x86 assembler; the arm64 translation makes it a barrier
+            return address + " mov rax, qword ptr [rax]\n# acquire\n"
         }
         if name = "runtime.pointer.is_null" {
             var pointer: string := integerExpression(source, pool, functionId, first)
@@ -3755,7 +3929,7 @@ begin
                 var greater: string := ".LxeStringGreater" + suffix
                 var equal: string := ".LxeStringEqual" + suffix
                 var done: string := ".LxeStringCompareDone" + suffix
-                var comparison: string := str.builder(leftString + " sub rsp, 16\n mov qword ptr [rsp], rax\n" + rightString + " mov rsi, rax\n mov rdi, qword ptr [rsp]\n add rsp, 16\n")
+                var comparison: string := str.builder(leftString + " sub rsp, 16\n mov qword ptr [rsp], rax\n" + rightString + " mov rsi, rax\n mov rdi, qword ptr [rsp]\n add rsp, 16\n lea rax, [rip+.LxeEmpty]\n test rdi, rdi\n cmovz rdi, rax\n test rsi, rsi\n cmovz rsi, rax\n")
                 comparison := str.append(comparison, less + ":\n movzx eax, byte ptr [rdi]\n movzx edx, byte ptr [rsi]\n cmp eax, edx\n jb " + less + "Value\n ja " + greater + "Value\n test eax, eax\n jz " + equal + "\n inc rdi\n inc rsi\n jmp " + less + "\n")
                 comparison := str.append(comparison, less + "Value:\n mov rax, -1\n jmp " + done + "\n" + greater + "Value:\n mov rax, 1\n jmp " + done + "\n" + equal + ":\n xor eax, eax\n" + done + ":\n")
                 if operation = 256 { return comparison + " test rax, rax\n sete al\n movzx rax, al\n" }
@@ -3784,7 +3958,7 @@ begin
                 var leftFloat: string := floatExpression(source, pool, mainId, ast.read(pool, id, 3))
                 var rightFloat: string := floatExpression(source, pool, mainId, ast.read(pool, id, 4))
                 if str.length(leftFloat) = 0 || str.length(rightFloat) = 0 { return "" }
-                var compare: string := leftFloat + " sub rsp, 16\n movsd qword ptr [rsp], xmm0\n" + rightFloat + " movapd xmm1, xmm0\n movsd xmm0, qword ptr [rsp]\n add rsp, 16\n ucomisd xmm0, xmm1\n"
+                var compare: string := floatPair(leftFloat, rightFloat) + " ucomisd xmm0, xmm1\n"
                 if operation = 256 { return compare + " sete al\n setnp dl\n and al, dl\n movzx rax, al\n" }
                 if operation = 257 { return compare + " setne al\n setp dl\n or al, dl\n movzx rax, al\n" }
                 if operation = 60 { return compare + " setb al\n setnp dl\n and al, dl\n movzx rax, al\n" }
@@ -4548,12 +4722,25 @@ begin
 
     fn integerHelpers(source: string, pool: *[12582912]int, program: [4]int): string
     begin
+        var owners: *[4096]int := alloc(8)
+        var result: string := helpersPart(source, pool, program, owners, -1)
+        free(owners)
+        return result
+    end
+
+    // The code of the functions other than main: all of them for part -1, otherwise (a worker of a parallel build,
+    // xe -t N) those whose owner is part ((*owners)[i] for the i-th function), each followed by a byte 1 so the driver
+    // can put the parts back together in the original order.
+    fn helpersPart(source: string, pool: *[12582912]int, program: [4]int, owners: *[4096]int, part: int): string
+    begin
         var output: string := str.builder("")
         var functionId: int := program[1]
         var visited: int := 0
         while functionId >= 0 && visited < program[2] {
             var name: string := str.slice(source, ast.read(pool, functionId, 3), ast.read(pool, functionId, 4))
-            if name != "main" {
+            var mine: int := 0
+            if part = -1 || (*owners)[visited] = part { mine := 1 }
+            if name != "main" && mine = 1 {
                 var statement: int := ast.read(pool, functionId, 6)
                 var quick: string := ""
                 if statement < 0 {
@@ -4632,6 +4819,7 @@ begin
                     output := str.append(output, ".LxeFnEnd" + token.number(functionId) + ":\n")
                 }
             }
+            if part >= 0 && mine = 1 { output := str.append(output, token.character(1)) }
             functionId := ast.read(pool, functionId, 5)
             visited := visited + 1
         }
@@ -4695,21 +4883,79 @@ begin
 
     fn generate(source: string, pool: *[12582912]int, program: [4]int): string
     begin
+        return generateWith(source, pool, program, constants(source), integerHelpers(source, pool, program))
+    end
+
+    // The read-only data every program has: messages, string and float constants (they depend on the source only).
+    fn constants(source: string): string
+    begin
+        // one lexer pass making what messages(), stringConstants() and floatConstants() make, in that order
+        var shown: string := str.builder("")
+        var strings: string := str.builder("")
+        var floats: string := str.builder("")
+        var position: int := 0
+        var line: int := 1
+        var size: int := str.length(source)
+        while position <= size {
+            var item: [4]int := lexer.scan(source, position, line)
+            if item[0] = token.endKind() { position := size + 1 }
+            else {
+                var width: int := item[2] - item[1]
+                if item[0] = token.nameKind() && (width = 5 || width = 7) {
+                    var word: string := str.slice(source, item[1], item[2])
+                    if word = "write" || word = "writeln" {
+                        var opening: [4]int := lexer.scan(source, item[2], item[3])
+                        var literal: [4]int := lexer.scan(source, opening[2], opening[3])
+                        var info: [4]int := literalInfo(source, literal)
+                        if opening[0] = 40 && info[0] = 1 {
+                            var newline: int := 0
+                            if word = "writeln" { newline := 1 }
+                            shown := str.append(shown, data(literalValue(source, info), literal[1], newline))
+                        }
+                    }
+                }
+                if item[0] = token.stringKind() { strings := str.append(strings, stringData(decode(str.slice(source, item[1], item[2])), item[1])) }
+                if item[0] = token.numberKind() {
+                    var value: string := str.slice(source, item[1], item[2])
+                    if str.find(value, ".") >= 0 { floats := str.append(floats, ".Lflt" + token.number(item[1]) + ":\n.double " + value + "\n") }
+                }
+                position := item[2]
+                line := item[3]
+            }
+        }
+        return str.append(str.append(shown, strings), floats)
+    end
+
+    // generate with the constants and the functions' code (all but main) already made (a parallel build makes them
+    // at the same time).
+    fn generateWith(source: string, pool: *[12582912]int, program: [4]int, data: string, helpers: string): string
+    begin
         var mainId: int := program[3]
         var mainBody: string := str.slice(source, ast.read(pool, mainId, 7), ast.read(pool, mainId, 8))
         var entry: string := runtime.startName()
         var separator: string := runtime.underscore()
-        var output: string := str.builder(".intel" + separator + "syntax noprefix\n.section .rodata\n" + messages(source) + stringConstants(source) + floatConstants(source))
+        var output: string := str.builder(".intel" + separator + "syntax noprefix\n.section .rodata\n" + data)
         output := str.append(output, ".section .text\n.Ltext0:\n.global " + entry + "\n" + entry + ":\n mov rdi, qword ptr [rsp]\n mov qword ptr [rip+.LxeArgc], rdi\n lea rsi, [rsp+8]\n mov qword ptr [rip+.LxeArgv], rsi\n lea rdx, [rsi+rdi*8+8]\n mov qword ptr [rip+.LxeEnv], rdx\n mov qword ptr [rip+.LxeStackBase], rsp\n call main\n mov edi, eax\n mov eax, 231\n syscall\n")
         if debugEnabled(source) = 1 { output := str.append(output, debugPrepare(source, pool)) }
-        var localCount: int := integerLocalCount(source, pool, mainId)
-        var stackSpace: int := 40 + (localCount + arrayTemporaryWords(source, pool, mainId)) * 8
-        if stackSpace % 16 != 0 { stackSpace := stackSpace + 8 }
-        output := str.append(output, ".global main\n.type main, @function\nmain:\n push rbp\n mov rbp, rsp\n sub rsp, " + token.number(stackSpace) + "\n")
-        output := str.append(output, integerLocalStatements(source, pool, mainId))
-        output := str.append(output, integerReturnCode(source, pool, mainId))
-        output := str.append(output, ".LxeFnEnd" + token.number(mainId) + ":\n")
-        output := str.append(output, integerHelpers(source, pool, program))
+        // main through the optimizing back end when it can take it (the entry label is then an alias of xemain)
+        var quickMain: string := ""
+        if debugEnabled(source) = 0 && ast.read(pool, mainId, 6) >= 0 { quickMain := fast.compile(source, pool, mainId) }
+        if str.length(quickMain) > 0 {
+            var mainLabel: string := functionLabel(qualifiedFunctionName(source, pool, mainId))
+            output := str.append(output, ".global main\n.type main, @function\nmain:\n jmp " + mainLabel + "\n")
+            output := str.append(output, quickMain)
+            output := str.append(output, ".LxeFnEnd" + token.number(mainId) + ":\n")
+        }
+        else {
+            var localCount: int := integerLocalCount(source, pool, mainId)
+            var stackSpace: int := 40 + (localCount + arrayTemporaryWords(source, pool, mainId)) * 8
+            if stackSpace % 16 != 0 { stackSpace := stackSpace + 8 }
+            output := str.append(output, ".global main\n.type main, @function\nmain:\n push rbp\n mov rbp, rsp\n sub rsp, " + token.number(stackSpace) + "\n")
+            output := str.append(output, integerLocalStatements(source, pool, mainId))
+            output := str.append(output, integerReturnCode(source, pool, mainId))
+            output := str.append(output, ".LxeFnEnd" + token.number(mainId) + ":\n")
+        }
+        output := str.append(output, helpers)
         output := str.append(output, ".Letext0:\n")
         output := str.append(output, runtime.assembly())
         if debugEnabled(source) = 1 { output := str.append(output, debug.sections(source, pool, program)) }

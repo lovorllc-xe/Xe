@@ -1,4 +1,4 @@
-# Xe syntax reference (self-hosted compiler, 2.3.0)
+# Xe syntax reference (self-hosted compiler, 2.5.0)
 
 The source of truth is `compiler/lexer.xe`, `compiler/parser.xe`, and `compiler/checker.xe`. Generics, globals/enums and the rest of the lowered features are implemented in `compiler/generics.xe` and `compiler/desugar.xe`.
 
@@ -7,9 +7,9 @@ The source of truth is `compiler/lexer.xe`, `compiler/parser.xe`, and `compiler/
 - Numbers: decimal `42`, hex `0xFF`, binary `0b1010`, `_` separators anywhere after the first digit (`1_000_000`, `0xFFFF_FFFF`), floats `3.14`, exponents `1e9`, `2.5e-3` (a `flt`). Negative values use unary `-`.
 - Character literals `'a'`, `'\n'`, `'\t'`, `'\0'`, `'\\'`, `'\''` are ints (byte values): `str.char(s, i) = 'a'`.
 - `null` is the null pointer (`p := null`, `return null`, `if p = null`, `@p = 0` still works). `sizeof(T)` is the size in bytes of a type (`alloc(sizeof(Point))`).
-- Strings use `"..."` with the escapes `\n \t \r \\ \"`. Strings are byte strings ending in a zero byte, and `str.length` counts bytes.
+- Strings use `"..."` with the escapes `\n \t \r \\ \"`, and may span lines (the newlines are part of the string). Strings are byte strings ending in a zero byte, and `str.length` counts bytes. An unterminated string is reported where it starts.
 - `//` starts a line comment, including at the end of a line. There are no block comments.
-- A newline ends a statement, except inside `( )` or `[ ]`: a call or index may span lines. `;` at the end of a line is still a **line continuation** for other expressions; it is never a statement terminator.
+- A newline ends a statement, except inside `( )` or `[ ]`: a call or index may span lines. `;` at the end of a line is still a **line continuation** for other expressions; it is never a statement terminator. Tokens left over after a complete statement are an error (`var x: int := 3 4`, `a := b c`, `return x y`).
 - `asm { ... }` is lexed as one raw token. Its contents go straight to the assembler.
 - Operator tokens are `:= = != < <= > >= << >> + - * / % & | ^ && || ! ~ @ #`. `==` is an **error**.
 
@@ -37,7 +37,7 @@ begin
 end
 ```
 - Globals can be used in any function. A function using them gets a hidden local `xeg` (a pointer to the block of globals). `&counter` is the address of the global. Initial values run before the first global is used. The garbage collector scans the globals.
-- A global name may not also name a function, type or module. A parameter or local variable with the same name hides the global in that function.
+- A top-level global name may not also name a top-level function, type or module. A parameter (also in the function's header) or local variable with the same name hides the global in that function, and inside a module the module's own functions and types hide a top-level global of the same name.
 
 ### Generics
 ```xe
@@ -132,7 +132,7 @@ switch value begin
         stmt
     default
         stmt
-end                       // no fallthrough; arms end at the next case/default/end
+end                       // no fallthrough; arms end at the next case/default/end; with two equal cases the first wins
 
 gc.begin {
     var t: *int := alloc(8)   // freed when the region closes
@@ -154,7 +154,8 @@ Precedence, from low to high:
 - `int / int` is integer division, and `%` truncates the way C does (`-7 % 3 = -1`). If either operand is `flt`, the result is `flt`.
 - An int value converts to `flt` when assigned or used to initialize a `flt` (`var f: flt := 3`); `cast.int`/`flt.toint` go the other way.
 - `string + string` concatenates. `string + int` is a compile error (use `str.number(n)` or `writeln("text", n)`).
-- `string = string` compares content.
+- `string = string` and `!=` compare content; `<`, `>`, `<=`, `>=` on strings are errors (`strings.compare` orders them). A string that was never set (an element of a new `[N]string`, a field in zeroed memory) is a null pointer and behaves as `""` in comparisons, `+`, `str.*` and printing.
+- Precedence is C-like, so `=`/`!=` bind tighter than `&`, `|`, `^`: `6 & 3 = 2` means `6 & (3 = 2)`. Parenthesize bit tests: `(flags & 4) != 0`.
 - Postfix operators: `a[i]`, slices `a[lo:hi]` (half-open; `[:hi]` and `[lo:]` are allowed and the result is a fixed array), field access `.f`, and calls `f(args)`.
 - Unary operators: `*p` dereferences, `&x` takes an address, `@p` turns a pointer into an int address, `#p` does a raw hardware read, `!` is logical not, and `~` is bitwise not.
 - There is no cast operator; casts are functions: `cast.flt(i)` (int to flt), `cast.int(f)` (flt to int, truncates), `cast.ptr(address)` (int to `*void`), `cast.addr(p)` (pointer to int, like `@p`). `alloc` returns `*void`, which you can assign to any pointer type (`var p: *Point := alloc(16)`); pass a pointer through `*void` to reinterpret it.

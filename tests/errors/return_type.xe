@@ -1,0 +1,10 @@
+// expect: the result of 'name' has type 'string', but the value has type 'int';
+fn name(): string
+begin
+    return 5
+end
+
+fn main(): int
+begin
+    return 0
+end

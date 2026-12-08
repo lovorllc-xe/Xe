@@ -33,8 +33,14 @@ begin
     // Blocks until a client sends a request.
     fn next(server: int): *httpserver.Request
     begin
-        var req: *httpserver.Request := alloc(56)
-        req.conn := tcp.accept(server)
+        return read(tcp.accept(server))
+    end
+
+    // Reads one request from a connection that is already accepted (https.next uses it after the TLS handshake).
+    fn read(conn: *tcp.Conn): *httpserver.Request
+    begin
+        var req: *httpserver.Request := alloc(sizeof(httpserver.Request))
+        req.conn := conn
         req.method := ""
         req.path := ""
         req.query := strmap.new()

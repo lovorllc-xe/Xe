@@ -1,0 +1,6 @@
+// expect: 'break' can only be used inside a 'while' or 'for' loop
+fn main(): int
+begin
+    break
+    return 0
+end

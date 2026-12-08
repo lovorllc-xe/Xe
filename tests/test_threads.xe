@@ -1,0 +1,242 @@
+// Threads: allocation from many threads at once (per-thread block caches), blocks freed by another thread, double
+// frees, collections while workers run, atomics, mutexes, semaphores, condition variables, wait groups and channels.
+uses atomic
+uses mutex
+uses semaphore
+uses condvar
+uses waitgroup
+uses channel
+uses threading
+
+type Job: record
+begin
+    id: int
+    rounds: int
+    sum: int
+    handoff: *[256]*int
+end
+
+global failures: int := 0
+global checks: int := 0
+global lock: *void := null
+global shared: int := 0
+global ready: *void := null
+global flag: int := 0
+global signal: *void := null
+global group: *void := null
+global done: *void := null
+global spin: *void := null
+global guarded: int := 0
+
+fn expect(name: string, ok: int)
+begin
+    checks := checks + 1
+    if ok = 0 {
+        writeln("FAIL ", name)
+        failures := failures + 1
+    }
+end
+
+// keeps up to 64 live blocks of several sizes, checks their contents, frees them in a shuffled order
+fn churn(argument: *void): int
+begin
+    var job: *Job := argument
+    var live: [64]*int
+    var sizes: [64]int
+    var bad: int := 0
+    var seed: int := job.id * 7919 + 1
+    for round := 1 to job.rounds {
+        seed := (seed * 1103515245 + 12345) % 2147483648
+        var slot: int := seed % 64
+        if live[slot] != null {
+            var block: *int := live[slot]
+            var words: int := sizes[slot] / 8
+            for w := 0 to words - 1 {
+                if *(block + w) != job.id * 1000000 + slot * 1000 + w { bad := bad + 1 }
+            }
+            free(block)
+        }
+        var size: int := 8 + (seed / 64) % 60 * 8
+        var fresh: *int := alloc(size)
+        for w := 0 to size / 8 - 1 {
+            if *(fresh + w) != 0 { bad := bad + 1 }
+            *(fresh + w) := job.id * 1000000 + slot * 1000 + w
+        }
+        live[slot] := fresh
+        sizes[slot] := size
+    }
+    for slot := 0 to 63 {
+        if live[slot] != null { free(live[slot]) }
+    }
+    job.sum := bad
+    return bad
+end
+
+// allocates blocks another thread frees
+fn producer(argument: *void): int
+begin
+    var job: *Job := argument
+    for i := 0 to 255 {
+        var block: *int := alloc(48)
+        *block := i
+        *(block + 5) := -i
+        (*job.handoff)[i] := block
+    }
+    return 0
+end
+
+fn collecting(argument: *void): int
+begin
+    var count: int := 0
+    for i := 1 to 20 {
+        runtime.gc.collect()
+        count := count + 1
+    }
+    return count
+end
+
+fn adder(argument: *void): int
+begin
+    for i := 1 to 50000 {
+        mutex.lock(lock)
+        shared := shared + 1
+        mutex.unlock(lock)
+    }
+    return 0
+end
+
+fn guardedAdder(argument: *void): int
+begin
+    for i := 1 to 20000 {
+        threading.mutex_lock(spin)
+        guarded := guarded + 1
+        threading.mutex_unlock(spin)
+    }
+    return 0
+end
+
+fn counter(argument: *void): int
+begin
+    var cell: *void := argument
+    for i := 1 to 50000 { atomic.increment(cell) }
+    return 0
+end
+
+fn waiter(argument: *void): int
+begin
+    mutex.lock(lock)
+    while flag = 0 { condvar.wait(signal, lock) }
+    mutex.unlock(lock)
+    waitgroup.done(group)
+    return 1
+end
+
+fn limited(argument: *void): int
+begin
+    var inside: *void := argument
+    for i := 1 to 200 {
+        semaphore.acquire(ready)
+        var now: int := atomic.increment(inside)
+        if now > 3 { atomic.store(done, 1) }
+        atomic.decrement(inside)
+        semaphore.release(ready)
+    }
+    return 0
+end
+
+fn sender(argument: *void): int
+begin
+    var ch: *channel.Channel := argument
+    for i := 1 to 10000 { channel.send(ch, i) }
+    return 0
+end
+
+fn main(): int
+begin
+    // allocation from 16 threads, with a thread collecting at the same time
+    var jobs: [16]*Job
+    var ids: [16]int
+    for t := 0 to 15 {
+        jobs[t] := alloc(sizeof(Job))
+        jobs[t].id := t + 1
+        jobs[t].rounds := 40000
+        ids[t] := thread.start(&churn, jobs[t])
+    }
+    var collector: int := thread.start(&collecting, null)
+    var bad: int := 0
+    for t := 0 to 15 { bad := bad + thread.join(ids[t]) }
+    expect("collections while threads run", thread.join(collector) = 20)
+    expect("16 threads allocate, fill and free", bad = 0)
+
+    // blocks made by one thread, freed by others, then freed twice
+    var handoff: *[256]*int := alloc(256 * 8)
+    var job: *Job := alloc(sizeof(Job))
+    job.handoff := handoff
+    thread.join(thread.start(&producer, job))
+    var intact: int := 1
+    for i := 0 to 255 {
+        if *(*handoff)[i] != i || *((*handoff)[i] + 5) != -i { intact := 0 }
+    }
+    expect("blocks from another thread", intact = 1)
+    var spare: [2]int
+    spare[0] := thread.start(&collecting, null)
+    for i := 0 to 255 { free((*handoff)[i]) }
+    for i := 0 to 255 { free((*handoff)[i]) }
+    thread.join(spare[0])
+    var fresh: [512]*int
+    var distinct: int := 1
+    for i := 0 to 511 {
+        fresh[i] := alloc(48)
+        *fresh[i] := i
+    }
+    for i := 0 to 511 {
+        if *fresh[i] != i { distinct := 0 }
+    }
+    expect("double free ignored, blocks reused once", distinct = 1)
+
+    // locks and the other primitives
+    lock := mutex.new()
+    for t := 0 to 7 { ids[t] := thread.start(&adder, null) }
+    for t := 0 to 7 { thread.join(ids[t]) }
+    expect("mutex", shared = 400000)
+    spin := threading.mutex_init()
+    for t := 0 to 15 { ids[t] := threading.create_thread(&guardedAdder, null) }
+    for t := 0 to 15 { threading.join_thread(ids[t]) }
+    expect("threading mutex with 16 threads", guarded = 320000)
+    var cell: *void := atomic.cell(0)
+    for t := 0 to 7 { ids[t] := thread.start(&counter, cell) }
+    for t := 0 to 7 { thread.join(ids[t]) }
+    expect("atomic increment", atomic.load(cell) = 400000)
+    signal := condvar.new()
+    group := waitgroup.new()
+    waitgroup.add(group, 6)
+    for t := 0 to 5 { ids[t] := thread.start(&waiter, null) }
+    mutex.lock(lock)
+    flag := 1
+    condvar.broadcast(signal)
+    mutex.unlock(lock)
+    waitgroup.wait(group)
+    var woken: int := 0
+    for t := 0 to 5 { woken := woken + thread.join(ids[t]) }
+    expect("condvar broadcast and waitgroup", woken = 6 && waitgroup.pending(group) = 0)
+    ready := semaphore.new(3)
+    done := atomic.cell(0)
+    var inside: *void := atomic.cell(0)
+    for t := 0 to 7 { ids[t] := thread.start(&limited, inside) }
+    for t := 0 to 7 { thread.join(ids[t]) }
+    expect("semaphore limits to 3", atomic.load(done) = 0 && semaphore.available(ready) = 3)
+    var ch: *channel.Channel := channel.new(16)
+    for t := 0 to 3 { ids[t] := thread.start(&sender, ch) }
+    var total: int := 0
+    for i := 1 to 40000 {
+        var got: [2]int := channel.recv(ch)
+        total := total + got[0]
+    }
+    for t := 0 to 3 { thread.join(ids[t]) }
+    expect("channel with 4 senders", total = 4 * 50005000)
+    channel.close(ch)
+    var after: [2]int := channel.recv(ch)
+    expect("closed channel", after[1] = 0 && channel.send(ch, 1) = 0)
+    writeln(checks - failures, "/", checks, " thread checks passed")
+    return failures
+end

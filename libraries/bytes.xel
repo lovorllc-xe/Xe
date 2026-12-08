@@ -205,6 +205,7 @@ begin
         var done: int := 0
         var reading: int := 1
         while reading = 1 {
+            buffer.size := done                // reserve keeps only the first `size` bytes when it grows the buffer
             if done + 65536 > buffer.capacity - 1 { reserve(buffer, done + 65536) }
             var n: int := syscall.invoke3(0, fd, buffer.data + done, buffer.capacity - 1 - done)
             if n <= 0 { reading := 0 }

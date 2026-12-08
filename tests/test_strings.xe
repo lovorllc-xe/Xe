@@ -1,0 +1,151 @@
+// The string built-ins (str.*), string operators and string building, in functions both back ends compile.
+
+global failures: int := 0
+global checks: int := 0
+
+fn expect(name: string, ok: int)
+begin
+    checks := checks + 1
+    if ok = 0 {
+        writeln("FAIL ", name)
+        failures := failures + 1
+    }
+end
+
+// plain loops over a string parameter (the optimizing back end inlines str.char here)
+fn vowels(text: string): int
+begin
+    var count: int := 0
+    for i := 0 to str.length(text) - 1 {
+        var c: int := str.char(text, i)
+        if c = 'a' || c = 'e' || c = 'i' || c = 'o' || c = 'u' { count := count + 1 }
+    }
+    return count
+end
+
+fn checksum(text: string): int
+begin
+    var hash: int := 5381
+    var i: int := 0
+    while i < str.length(text) {
+        hash := hash * 33 + str.char(text, i)
+        i := i + 1
+    }
+    return hash
+end
+
+fn reversed(text: string): string
+begin
+    var out: string := str.builder("")
+    var i: int := str.length(text) - 1
+    while i >= 0 {
+        out := str.append(out, str.fromchar(str.char(text, i)))
+        i := i - 1
+    }
+    return out
+end
+
+fn joined(count: int): string
+begin
+    var out: string := str.builder("")
+    for i := 1 to count {
+        if i > 1 { out := str.append(out, ",") }
+        out := str.append(out, str.number(i))
+    }
+    return out
+end
+
+fn upper(text: string): string
+begin
+    var out: string := str.builder("")
+    for i := 0 to str.length(text) - 1 {
+        var c: int := str.char(text, i)
+        if c >= 'a' && c <= 'z' { c := c - 32 }
+        out := str.append(out, str.fromchar(c))
+    }
+    return out
+end
+
+fn words(text: string): int
+begin
+    var count: int := 0
+    var inside: int := 0
+    for i := 0 to str.length(text) - 1 {
+        if str.char(text, i) = ' ' { inside := 0 }
+        else {
+            if inside = 0 { count := count + 1 }
+            inside := 1
+        }
+    }
+    return count
+end
+
+fn main(): int
+begin
+    // length, char, slice, find
+    expect("length", str.length("hello") = 5 && str.length("") = 0)
+    expect("length escapes", str.length("a\tb\n") = 4 && str.length("\\\"") = 2)
+    expect("char", str.char("abc", 0) = 97 && str.char("abc", 2) = 'c')
+    expect("char literals", '\n' = 10 && '\t' = 9 && '\0' = 0 && '\\' = 92 && '\'' = 39)
+    expect("slice", str.slice("hello world", 6, 11) = "world" && str.slice("abc", 0, 0) = "")
+    expect("slice whole", str.slice("abc", 0, 3) = "abc")
+    expect("find", str.find("hello world", "o w") = 4 && str.find("abc", "z") = -1)
+    expect("find first", str.find("aaaa", "aa") = 0 && str.find("xyz", "") = 0)
+    expect("find at end", str.find("abcdef", "ef") = 4)
+    // comparison
+    expect("equal", "abc" = "abc" && ("abc" != "abd") && str.equal("x", "x") = 1)
+    expect("not equal length", ("abc" = "abcd") = 0 && ("" = "") = 1)
+    expect("equal built", str.builder("ab") + "c" = "abc")
+    // numbers and characters
+    expect("number", str.number(0) = "0" && str.number(-45) = "-45" && str.number(1234567890123) = "1234567890123")
+    expect("number extremes", str.number(9223372036854775807) = "9223372036854775807" && str.number(-9223372036854775807 - 1) = "-9223372036854775808")
+    expect("fromchar", str.fromchar(65) = "A" && str.length(str.fromchar(10)) = 1)
+    // concatenation and builders
+    var greeting: string := "Hello" + ", " + "Xe" + "!"
+    expect("concat", greeting = "Hello, Xe!" && str.length(greeting) = 10)
+    expect("concat empty", "" + "" = "" && "a" + "" = "a")
+    expect("joined", joined(5) = "1,2,3,4,5" && str.length(joined(1000)) = 3892)
+    var big: string := str.builder("")
+    for i := 1 to 100000 { big := str.append(big, "xy") }
+    expect("builder large", str.length(big) = 200000 && str.char(big, 199999) = 'y')
+    expect("builder find", str.find(big, "yx") = 1)
+    // the string functions above
+    expect("vowels", vowels("the quick brown fox jumps over the lazy dog") = 11 && vowels("") = 0)
+    expect("checksum", checksum("") = 5381 && checksum("a") = 5381 * 33 + 97)
+    expect("reversed", reversed("stressed") = "desserts" && reversed("") = "")
+    expect("upper", upper("Xe lang 2.5") = "XE LANG 2.5")
+    expect("words", words("  one two   three ") = 3 && words("") = 0)
+    // strings in records and arrays
+    var names: [4]string
+    names[0] := "zero"
+    names[3] := "three"
+    expect("string array", names[0] = "zero" && names[1] = "" && str.length(names[3]) = 5)
+    var total: int := 0
+    for i := 0 to 3 { total := total + str.length(names[i]) }
+    expect("string array lengths", total = 9)
+    // an element never assigned is a null pointer that behaves as ""
+    expect("unset element compares", (names[1] = "") = 1 && (names[2] != "x") = 1 && (names[1] = names[2]) = 1)
+    expect("unset element concat", names[1] + "x" = "x" && "y" + names[2] = "y")
+    expect("unset element find", str.find(names[1], "a") = -1 && str.find("abc", names[1]) = 0)
+    expect("unset element builder", str.append(str.builder(names[1]), "q") = "q" && str.append(names[2], "r") = "r")
+    // appending to a plain (non-builder) string copies it and leaves the original alone
+    var plain: string := "abc"
+    var longer: string := str.append(plain, "def")
+    expect("append to literal", longer = "abcdef" && plain = "abc")
+    // slices of slices, and building from parts
+    var text: string := "alpha,beta,gamma"
+    var first: int := str.find(text, ",")
+    var rest: string := str.slice(text, first + 1, str.length(text))
+    expect("split by find", str.slice(text, 0, first) = "alpha" && rest = "beta,gamma")
+    expect("second field", str.slice(rest, 0, str.find(rest, ",")) = "beta")
+    // a string compared after many appends keeps a correct length
+    var grown: string := str.builder("a")
+    var other: string := str.builder("b")
+    for i := 1 to 1000 {
+        grown := str.append(grown, "a")
+        other := str.append(other, "b")
+    }
+    expect("interleaved builders", str.length(grown) = 1001 && str.length(other) = 1001 && str.char(other, 1000) = 'b')
+    writeln(checks - failures, "/", checks, " string checks passed")
+    return failures
+end

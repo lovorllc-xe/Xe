@@ -1,0 +1,15 @@
+// expect: function 'f' is defined more than once
+fn f(): int
+begin
+    return 1
+end
+
+fn f(): int
+begin
+    return 2
+end
+
+fn main(): int
+begin
+    return f()
+end

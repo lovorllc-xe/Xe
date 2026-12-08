@@ -1,0 +1,12 @@
+// expect: 'f' is a global name; it cannot also be used as a function, type or mo
+global f: int := 1
+
+fn f(): int
+begin
+    return 1
+end
+
+fn main(): int
+begin
+    return 0
+end

@@ -141,7 +141,15 @@ begin
                         // a string or asm token that runs past the end of the line continues on the next lines
                         if (item[0] = token.stringKind() || item[0] = token.assemblyKind()) && item[2] > finish { rawEnd := item[2] }
                     }
-                    item := lexer.scan(source, item[2], item[3])
+                    // a character literal ('"', '{', '\\') is one value: skip it whole so its contents are not
+                    // read as the start of a string or as a bracket
+                    var resume: int := item[2]
+                    if item[0] = 39 {
+                        var literal: *[2]int := alloc(16)
+                        if desugar.charValue(source, item[1], literal) = 1 { resume := (*literal)[1] }
+                        free(literal)
+                    }
+                    item := lexer.scan(source, resume, item[3])
                 }
                 if verbatim = 1 {
                     out := str.append(out, trimEnd(line) + "\n")

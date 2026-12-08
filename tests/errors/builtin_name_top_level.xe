@@ -1,0 +1,10 @@
+// expect: 'free' is a built-in function; put this function in a module (it is th
+fn free(x: int): int
+begin
+    return x
+end
+
+fn main(): int
+begin
+    return 0
+end

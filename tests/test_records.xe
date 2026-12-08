@@ -1,0 +1,241 @@
+// Records: by value, through pointers, arrays of records, nested records and arrays inside records,
+// records returned from functions, linked structures and fixed arrays passed and returned by value.
+
+global failures: int := 0
+global checks: int := 0
+
+type Point: record
+begin
+    x: int
+    y: int
+end
+
+type Body: record
+begin
+    position: Point
+    mass: flt
+    tags: [4]int
+    name: string
+end
+
+type Node: record
+begin
+    value: int
+    next: *Node
+end
+
+type Tree: record
+begin
+    key: int
+    left: *Tree
+    right: *Tree
+end
+
+fn expect(name: string, ok: int)
+begin
+    checks := checks + 1
+    if ok = 0 {
+        writeln("FAIL ", name)
+        failures := failures + 1
+    }
+end
+
+fn make(x: int, y: int): Point
+begin
+    var p: Point
+    p.x := x
+    p.y := y
+    return p
+end
+
+fn manhattan(a: Point, b: Point): int
+begin
+    var dx: int := a.x - b.x
+    var dy: int := a.y - b.y
+    if dx < 0 { dx := -dx }
+    if dy < 0 { dy := -dy }
+    return dx + dy
+end
+
+// a copy: changing it does not change the caller's record
+fn moved(p: Point): int
+begin
+    p.x := p.x + 100
+    return p.x
+end
+
+fn shift(p: *Point, dx: int)
+begin
+    p.x := p.x + dx
+end
+
+// array of records through a pointer (the optimizing back end compiles *[N]Rec)
+fn centroid(points: *[64]Point, count: int): Point
+begin
+    var sx: int := 0
+    var sy: int := 0
+    for i := 0 to count - 1 {
+        sx := sx + (*points)[i].x
+        sy := sy + (*points)[i].y
+    }
+    return make(sx / count, sy / count)
+end
+
+fn scale(points: *[64]Point, count: int, factor: int)
+begin
+    for i := 0 to count - 1 {
+        (*points)[i].x := (*points)[i].x * factor
+        (*points)[i].y := (*points)[i].y * factor
+    }
+end
+
+fn push(head: *Node, value: int): *Node
+begin
+    var node: *Node := alloc(sizeof(Node))
+    node.value := value
+    node.next := head
+    return node
+end
+
+fn sumList(head: *Node): int
+begin
+    var total: int := 0
+    var cursor: *Node := head
+    while cursor != null {
+        total := total + cursor.value
+        cursor := cursor.next
+    }
+    return total
+end
+
+fn reverse(head: *Node): *Node
+begin
+    var previous: *Node := null
+    var cursor: *Node := head
+    while cursor != null {
+        var following: *Node := cursor.next
+        cursor.next := previous
+        previous := cursor
+        cursor := following
+    }
+    return previous
+end
+
+fn insert(root: *Tree, key: int): *Tree
+begin
+    if root = null {
+        var leaf: *Tree := alloc(sizeof(Tree))
+        leaf.key := key
+        leaf.left := null
+        leaf.right := null
+        return leaf
+    }
+    if key < root.key { root.left := insert(root.left, key) }
+    else { root.right := insert(root.right, key) }
+    return root
+end
+
+fn height(root: *Tree): int
+begin
+    if root = null { return 0 }
+    var l: int := height(root.left)
+    var r: int := height(root.right)
+    if l > r { return l + 1 }
+    return r + 1
+end
+
+fn inorder(root: *Tree, out: *[128]int, count: *int)
+begin
+    if root = null { return }
+    inorder(root.left, out, count)
+    (*out)[*count] := root.key
+    *count := *count + 1
+    inorder(root.right, out, count)
+end
+
+fn squares(): [8]int
+begin
+    var result: [8]int
+    for i := 0 to 7 { result[i] := i * i }
+    return result
+end
+
+fn total(values: [8]int): int
+begin
+    var sum: int := 0
+    for i := 0 to 7 { sum := sum + values[i] }
+    values[0] := 999
+    return sum
+end
+
+fn main(): int
+begin
+    var a: Point := make(1, 2)
+    var b: Point := make(4, -2)
+    expect("returned record", a.x = 1 && a.y = 2 && b.y = -2)
+    expect("record by value", manhattan(a, b) = 7)
+    expect("copy on call", moved(a) = 101 && a.x = 1)
+    shift(&a, 5)
+    expect("pointer parameter", a.x = 6)
+    var c: Point := a
+    c.y := 50
+    expect("assignment copies", a.y = 2 && c.y = 50 && c.x = 6)
+
+    var body: Body
+    body.position.x := 3
+    body.position.y := 4
+    body.mass := 2.5
+    body.tags[3] := 77
+    body.name := "probe"
+    expect("nested record", body.position.x + body.position.y = 7)
+    expect("array in record", body.tags[3] = 77 && body.tags[0] = 0)
+    expect("flt and string fields", body.mass > 2.4 && body.name = "probe")
+    var heap: *Body := alloc(sizeof(Body))
+    heap.position := make(9, 8)
+    heap.tags[1] := 5
+    expect("record pointer auto-deref", heap.position.x = 9 && (*heap).position.y = 8 && heap.tags[1] = 5)
+    expect("sizeof", sizeof(Point) = 16 && sizeof(Body) >= 16 + 8 + 32 + 8)
+
+    var points: [64]Point
+    for i := 0 to 63 { points[i] := make(i, 2 * i) }
+    var middle: Point := centroid(&points, 64)
+    expect("array of records", middle.x = 31 && middle.y = 63)
+    scale(&points, 64, 3)
+    expect("array of records written", points[10].x = 30 && points[10].y = 60 && points[63].y = 378)
+    expect("record in array copied out", manhattan(points[1], points[0]) = 9)
+
+    var list: *Node := null
+    for i := 1 to 1000 { list := push(list, i) }
+    expect("linked list", sumList(list) = 500500 && list.value = 1000)
+    list := reverse(list)
+    expect("reversed list", list.value = 1 && list.next.value = 2 && sumList(list) = 500500)
+
+    var root: *Tree := null
+    var key: int := 7
+    for i := 1 to 100 {
+        key := (key * 37 + 11) % 101
+        root := insert(root, key)
+    }
+    var sorted: [128]int
+    var count: int := 0
+    inorder(root, &sorted, &count)
+    var ordered: int := 1
+    for i := 1 to count - 1 {
+        if sorted[i - 1] > sorted[i] { ordered := 0 }
+    }
+    expect("tree in order", count = 100 && ordered = 1)
+    expect("tree height", height(root) >= 7 && height(root) < 100)
+
+    var sq: [8]int := squares()
+    expect("array returned by value", sq[7] = 49 && sq[3] = 9)
+    expect("array passed by value", total(sq) = 140 && sq[0] = 0)
+    var half: [4]int := sq[2:6]
+    expect("array slice", half[0] = 4 && half[3] = 25)
+    var grid: [3][3]int
+    for r := 0 to 2 {
+        for k := 0 to 2 { grid[r][k] := r * 3 + k }
+    }
+    expect("two-dimensional array", grid[2][1] = 7 && grid[1][2] = 5)
+    writeln(checks - failures, "/", checks, " record checks passed")
+    return failures
+end

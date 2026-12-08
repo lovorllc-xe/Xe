@@ -1,0 +1,107 @@
+// flt arithmetic, conversions, comparisons, formatting and math.sqrt, in plain functions (both back ends).
+uses math
+
+global failures: int := 0
+global checks: int := 0
+
+fn expect(name: string, ok: int)
+begin
+    checks := checks + 1
+    if ok = 0 {
+        writeln("FAIL ", name)
+        failures := failures + 1
+    }
+end
+
+fn near(a: flt, b: flt): int
+begin
+    var d: flt := a - b
+    if d < 0.0 { d := 0.0 - d }
+    return d < 0.000000001
+end
+
+fn average(values: *[16]flt, count: int): flt
+begin
+    var sum: flt := 0.0
+    for i := 0 to count - 1 { sum := sum + (*values)[i] }
+    return sum / cast.flt(count)
+end
+
+fn hypot(a: flt, b: flt): flt
+begin
+    return math.sqrt(a * a + b * b)
+end
+
+fn polynomial(x: flt): flt
+begin
+    return ((2.0 * x - 3.0) * x + 4.0) * x - 5.0
+end
+
+fn harmonic(n: int): flt
+begin
+    var total: flt := 0.0
+    var i: int := 1
+    while i <= n {
+        total := total + 1.0 / cast.flt(i)
+        i := i + 1
+    }
+    return total
+end
+
+fn clampFlt(x: flt, low: flt, high: flt): flt
+begin
+    if x < low { return low }
+    if x > high { return high }
+    return x
+end
+
+fn newton(x: flt): flt
+begin
+    var guess: flt := x
+    for i := 1 to 40 { guess := (guess + x / guess) / 2.0 }
+    return guess
+end
+
+fn main(): int
+begin
+    expect("add", near(0.1 + 0.2, 0.3) = 1)
+    expect("sub mul div", near(7.5 - 2.25, 5.25) = 1 && near(1.5 * 4.0, 6.0) = 1 && near(1.0 / 8.0, 0.125) = 1)
+    expect("precedence", near(1.0 + 2.0 * 3.0, 7.0) = 1 && near((1.0 + 2.0) * 3.0, 9.0) = 1)
+    expect("negative", near(0.0 - 2.5, -2.5) = 1 && near(-1.5 * -2.0, 3.0) = 1)
+    expect("compare", 1.5 < 2.5 && 2.5 > 1.5 && 2.0 <= 2.0 && 2.0 >= 2.0 && (1.0 != 2.0))
+    expect("equal", (0.5 = 0.5) = 1 && (0.5 = 0.25) = 0)
+    expect("exponent literals", near(1e3, 1000.0) = 1 && near(2.5e-3, 0.0025) = 1)
+    var f: flt := 3
+    expect("int to flt on assignment", near(f, 3.0) = 1)
+    expect("cast.flt", near(cast.flt(7), 7.0) = 1 && near(cast.flt(-7), -7.0) = 1)
+    expect("cast.int truncates", cast.int(3.99) = 3 && cast.int(-3.99) = -3 && cast.int(0.0) = 0)
+    expect("flt.toint", flt.toint(42.9) = 42)
+    expect("large conversion", cast.int(cast.flt(1000000000000)) = 1000000000000)
+    expect("format", flt.format(3.14159, 2) = "3.14" && flt.format(2.0, 0) = "2" && flt.format(-0.5, 1) = "-0.5")
+    expect("format rounding", flt.format(1.005, 1) = "1.0" && flt.format(9.96, 1) = "10.0")
+    expect("format many decimals", flt.format(0.125, 3) = "0.125")
+    expect("sqrt", near(math.sqrt(2.0) * math.sqrt(2.0), 2.0) = 1 && near(math.sqrt(144.0), 12.0) = 1)
+    expect("sqrt zero", near(math.sqrt(0.0), 0.0) = 1)
+    expect("hypot", near(hypot(3.0, 4.0), 5.0) = 1 && near(hypot(5.0, 12.0), 13.0) = 1)
+    expect("newton", near(newton(2.0), math.sqrt(2.0)) = 1)
+    expect("polynomial", near(polynomial(0.0), -5.0) = 1 && near(polynomial(2.0), 7.0) = 1)
+    expect("harmonic", near(harmonic(1), 1.0) = 1 && near(harmonic(4), 2.0833333333333335) = 1)
+    var values: [16]flt
+    for i := 0 to 15 { values[i] := cast.flt(i) * 0.5 }
+    expect("average", near(average(&values, 16), 3.75) = 1 && near(average(&values, 1), 0.0) = 1)
+    expect("clamp", near(clampFlt(5.0, 0.0, 1.0), 1.0) = 1 && near(clampFlt(-5.0, 0.0, 1.0), 0.0) = 1 && near(clampFlt(0.5, 0.0, 1.0), 0.5) = 1)
+    // flt and int mixed: an int operand makes the result flt
+    var n: int := 3
+    var mixed: flt := 1.5 * cast.flt(n)
+    expect("mixed", near(mixed, 4.5) = 1)
+    // accumulate many small values
+    var sum: flt := 0.0
+    for i := 1 to 1000000 { sum := sum + 0.000001 }
+    expect("accumulate", sum > 0.999999 && sum < 1.000001)
+    // a flt survives a call that uses many registers
+    var a: flt := 1.25
+    var b: flt := hypot(6.0, 8.0)
+    expect("kept across calls", near(a + b, 11.25) = 1)
+    writeln(checks - failures, "/", checks, " float checks passed")
+    return failures
+end

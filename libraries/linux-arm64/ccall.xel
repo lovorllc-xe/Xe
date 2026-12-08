@@ -1,0 +1,486 @@
+// ccall (Linux AArch64): calls C functions with the AAPCS64 convention and loads shared libraries at run time
+// (dlopen/dlsym). The platform half of `ffi` for -p linux-arm64. The Xe code is translated x86-64 (compiler/arm64.xe);
+// the parts between "#arm64" and "#end" are native AArch64, copied as they are: there the parameters are still in
+// x0.. x5 (rdi.. r9) and [x29+16].. (the stack ones), the result goes to x6 (rax), and the x86 epilogue is
+// "mov x28, x29; ldr x29, [x28], #8; ldr x30, [x28], #8; ret". C code runs on the real sp, which the platform layer
+// keeps separate from the x86 stack in x28 (8 MiB for the main thread, 256 KiB for each thread). C may use x28 for
+// itself, so each call stores x28 in the thread's slot (xe.arm.slot28) and a callback from C reloads it. Callbacks
+// must come from threads Xe started (or the main thread).
+// xe-link: libc.so.6
+
+module ccall
+begin
+    fn call0(target: int): int
+    begin
+        asm {
+#arm64
+           mov x9, x0
+           bl xe.arm.slot28
+           str x28, [x10]
+           blr x9
+           mov x6, x0
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    fn call1(target: int, a: int): int
+    begin
+        asm {
+#arm64
+           mov x9, x0
+           mov x0, x1
+           bl xe.arm.slot28
+           str x28, [x10]
+           blr x9
+           mov x6, x0
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    fn call2(target: int, a: int, b: int): int
+    begin
+        asm {
+#arm64
+           mov x9, x0
+           mov x0, x1
+           mov x1, x2
+           bl xe.arm.slot28
+           str x28, [x10]
+           blr x9
+           mov x6, x0
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    fn call3(target: int, a: int, b: int, c: int): int
+    begin
+        asm {
+#arm64
+           mov x9, x0
+           mov x0, x1
+           mov x1, x2
+           mov x2, x3
+           bl xe.arm.slot28
+           str x28, [x10]
+           blr x9
+           mov x6, x0
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    fn call4(target: int, a: int, b: int, c: int, d: int): int
+    begin
+        asm {
+#arm64
+           mov x9, x0
+           mov x0, x1
+           mov x1, x2
+           mov x2, x3
+           mov x3, x4
+           bl xe.arm.slot28
+           str x28, [x10]
+           blr x9
+           mov x6, x0
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    fn call5(target: int, a: int, b: int, c: int, d: int, e: int): int
+    begin
+        asm {
+#arm64
+           mov x9, x0
+           mov x0, x1
+           mov x1, x2
+           mov x2, x3
+           mov x3, x4
+           mov x4, x5
+           bl xe.arm.slot28
+           str x28, [x10]
+           blr x9
+           mov x6, x0
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    fn call6(target: int, a: int, b: int, c: int, d: int, e: int, f: int): int
+    begin
+        asm {
+#arm64
+           mov x9, x0
+           mov x0, x1
+           mov x1, x2
+           mov x2, x3
+           mov x3, x4
+           mov x4, x5
+           ldr x5, [x29, #16]
+           bl xe.arm.slot28
+           str x28, [x10]
+           blr x9
+           mov x6, x0
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    fn call8(target: int, a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int): int
+    begin
+        asm {
+#arm64
+           mov x9, x0
+           mov x0, x1
+           mov x1, x2
+           mov x2, x3
+           mov x3, x4
+           mov x4, x5
+           ldr x5, [x29, #16]
+           ldr x6, [x29, #24]
+           ldr x7, [x29, #32]
+           bl xe.arm.slot28
+           str x28, [x10]
+           blr x9
+           mov x6, x0
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    fn call10(target: int, a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int): int
+    begin
+        asm {
+#arm64
+           mov x9, x0
+           mov x0, x1
+           mov x1, x2
+           mov x2, x3
+           mov x3, x4
+           mov x4, x5
+           ldr x5, [x29, #16]
+           ldr x6, [x29, #24]
+           ldr x7, [x29, #32]
+           sub sp, sp, #16
+           ldr x10, [x29, #40]
+           ldr x11, [x29, #48]
+           stp x10, x11, [sp]
+           bl xe.arm.slot28
+           str x28, [x10]
+           blr x9
+           add sp, sp, #16
+           mov x6, x0
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    // Address of the first byte of a string (Xe strings are NUL terminated, so they are valid C strings).
+    fn cstr(text: string): int
+    begin
+        var holder: *[1]string := alloc(16)
+        (*holder)[0] := text
+        var raw: *void := holder
+        var address: int := runtime.hw.read32(raw) & 4294967295
+        address := address | ((runtime.hw.read32(raw + 4) & 4294967295) << 32)
+        free(holder)
+        return address
+    end
+
+    fn dlopen_address(): int
+    begin
+        asm {
+#arm64
+           adrp x6, :got:dlopen
+           ldr x6, [x6, :got_lo12:dlopen]
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+    fn dlsym_address(): int
+    begin
+        asm {
+#arm64
+           adrp x6, :got:dlsym
+           ldr x6, [x6, :got_lo12:dlsym]
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    // The thunk n (0..31) that C calls: it keeps the AAPCS64 callee-saved d8..d15, calls the Xe function through the
+    // x86 stack and returns its result in x0.
+    fn thunk(n: int): int
+    begin
+        asm {
+#arm64
+           adrp x6, xe.arm.callback0
+           add x6, x6, :lo12:xe.arm.callback0
+           mov x9, #8
+           madd x6, x0, x9, x6
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+#end
+        }
+        return 0
+    end
+
+    fn table(): int
+    begin
+        asm {
+#arm64
+           adrp x6, xe.arm.callbacks
+           add x6, x6, :lo12:xe.arm.callbacks
+           mov x28, x29
+           ldr x29, [x28], #8
+           ldr x30, [x28], #8
+           ret
+           .balign 4
+           .global xe.arm.callback0
+xe.arm.callback0:
+           mov x10, #0
+           b xe.arm.callback
+           .global xe.arm.callback1
+xe.arm.callback1:
+           mov x10, #1
+           b xe.arm.callback
+           .global xe.arm.callback2
+xe.arm.callback2:
+           mov x10, #2
+           b xe.arm.callback
+           .global xe.arm.callback3
+xe.arm.callback3:
+           mov x10, #3
+           b xe.arm.callback
+           .global xe.arm.callback4
+xe.arm.callback4:
+           mov x10, #4
+           b xe.arm.callback
+           .global xe.arm.callback5
+xe.arm.callback5:
+           mov x10, #5
+           b xe.arm.callback
+           .global xe.arm.callback6
+xe.arm.callback6:
+           mov x10, #6
+           b xe.arm.callback
+           .global xe.arm.callback7
+xe.arm.callback7:
+           mov x10, #7
+           b xe.arm.callback
+           .global xe.arm.callback8
+xe.arm.callback8:
+           mov x10, #8
+           b xe.arm.callback
+           .global xe.arm.callback9
+xe.arm.callback9:
+           mov x10, #9
+           b xe.arm.callback
+           .global xe.arm.callback10
+xe.arm.callback10:
+           mov x10, #10
+           b xe.arm.callback
+           .global xe.arm.callback11
+xe.arm.callback11:
+           mov x10, #11
+           b xe.arm.callback
+           .global xe.arm.callback12
+xe.arm.callback12:
+           mov x10, #12
+           b xe.arm.callback
+           .global xe.arm.callback13
+xe.arm.callback13:
+           mov x10, #13
+           b xe.arm.callback
+           .global xe.arm.callback14
+xe.arm.callback14:
+           mov x10, #14
+           b xe.arm.callback
+           .global xe.arm.callback15
+xe.arm.callback15:
+           mov x10, #15
+           b xe.arm.callback
+           .global xe.arm.callback16
+xe.arm.callback16:
+           mov x10, #16
+           b xe.arm.callback
+           .global xe.arm.callback17
+xe.arm.callback17:
+           mov x10, #17
+           b xe.arm.callback
+           .global xe.arm.callback18
+xe.arm.callback18:
+           mov x10, #18
+           b xe.arm.callback
+           .global xe.arm.callback19
+xe.arm.callback19:
+           mov x10, #19
+           b xe.arm.callback
+           .global xe.arm.callback20
+xe.arm.callback20:
+           mov x10, #20
+           b xe.arm.callback
+           .global xe.arm.callback21
+xe.arm.callback21:
+           mov x10, #21
+           b xe.arm.callback
+           .global xe.arm.callback22
+xe.arm.callback22:
+           mov x10, #22
+           b xe.arm.callback
+           .global xe.arm.callback23
+xe.arm.callback23:
+           mov x10, #23
+           b xe.arm.callback
+           .global xe.arm.callback24
+xe.arm.callback24:
+           mov x10, #24
+           b xe.arm.callback
+           .global xe.arm.callback25
+xe.arm.callback25:
+           mov x10, #25
+           b xe.arm.callback
+           .global xe.arm.callback26
+xe.arm.callback26:
+           mov x10, #26
+           b xe.arm.callback
+           .global xe.arm.callback27
+xe.arm.callback27:
+           mov x10, #27
+           b xe.arm.callback
+           .global xe.arm.callback28
+xe.arm.callback28:
+           mov x10, #28
+           b xe.arm.callback
+           .global xe.arm.callback29
+xe.arm.callback29:
+           mov x10, #29
+           b xe.arm.callback
+           .global xe.arm.callback30
+xe.arm.callback30:
+           mov x10, #30
+           b xe.arm.callback
+           .global xe.arm.callback31
+xe.arm.callback31:
+           mov x10, #31
+           b xe.arm.callback
+xe.arm.callback:
+           stp x29, x30, [sp, #-96]!
+           stp x27, x28, [sp, #80]
+           mov x12, x10
+           bl xe.arm.slot28
+           ldr x28, [x10]
+           mov x10, x12
+           stp d8, d9, [sp, #16]
+           stp d10, d11, [sp, #32]
+           stp d12, d13, [sp, #48]
+           stp d14, d15, [sp, #64]
+           adrp x9, xe.arm.callbacks
+           add x9, x9, :lo12:xe.arm.callbacks
+           ldr x9, [x9, x10, lsl #3]
+           adr x10, 1f
+           str x10, [x28, #-8]!
+           mov x27, #0
+           br x9
+1:
+           mov x0, x6
+           ldp d8, d9, [sp, #16]
+           ldp d10, d11, [sp, #32]
+           ldp d12, d13, [sp, #48]
+           ldp d14, d15, [sp, #64]
+           ldp x27, x28, [sp, #80]
+           ldp x29, x30, [sp], #96
+           ret
+           .pushsection .bss
+           .balign 8
+xe.arm.callbacks:
+           .skip 256
+           .popsection
+#end
+        }
+        return 0
+    end
+
+    // A C function pointer that calls the Xe function at target (at most 32 per program; 0 when they are used up).
+    fn callback(target: int): int
+    begin
+        var slots: *[32]int := cast.ptr(table())
+        var n: int := 0
+        while n < 32 {
+            if (*slots)[n] = target { return thunk(n) }
+            if (*slots)[n] = 0 {
+                (*slots)[n] := target
+                return thunk(n)
+            }
+            n := n + 1
+        }
+        return 0
+    end
+
+    fn convention(): string
+    begin
+        return "aapcs64"
+    end
+
+    // Loads a shared library ("libvulkan.so.1"); returns its handle, or 0 when it cannot be loaded.
+    fn open_library(name: string): int
+    begin
+        return call2(dlopen_address(), cstr(name), 2)
+    end
+
+    // Address of a function in a loaded library, or 0.
+    fn symbol(library: int, name: string): int
+    begin
+        if library = 0 { return 0 }
+        return call2(dlsym_address(), library, cstr(name))
+    end
+end

@@ -12,6 +12,10 @@ format.xe
 lsp.xe
 fast.xe
 optimizer.xe
+floatbits.xe
+x86asm.xe
+arm64asm.xe
+arm64.xe
 debug.xe
 runtime.xe
 memory.xe

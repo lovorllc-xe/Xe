@@ -1,4 +1,81 @@
-XE 2.3.0
+XE 2.5.0
+
+WHAT CHANGED IN 2.5.0
+=====================
+Existing programs keep working; the language is unchanged. New:
+
+ - Security libraries (Linux; they load the system OpenSSL at run time through ffi, nothing is linked at build time):
+     tls      TLS 1.2/1.3 clients and servers over tcp. Certificates and host names are checked by default; the key
+              exchange prefers the post-quantum hybrid X25519MLKEM768 (OpenSSL 3.5+), then X25519 and the NIST
+              curves. tls.set_groups / tls.set_min_version change the algorithms, tls.trust adds a CA file,
+              tls.version / tls.group / tls.cipher / tls.post_quantum describe a connection.
+     https    get / post / put / delete / request for https:// and http:// URLs (http.Response records), and
+              https.next(server, ctx) for HTTPS servers built on httpserver.
+     pqc      ML-KEM-512/768/1024 and X25519MLKEM768 key encapsulation (FIPS 203), ML-DSA-44/65/87 (FIPS 204) and
+              SLH-DSA (FIPS 205) signatures, plus Ed25519 and X25519, all through the same generate / public_key /
+              load_public / encapsulate / decapsulate / sign / verify calls.
+     crypt    AES-256-GCM and ChaCha20-Poly1305 (seal / open), digests (SHA-2, SHA-3, SHAKE), HMAC, HKDF, secure
+              random bytes and a constant-time compare.
+     openssl  finds libssl / libcrypto; openssl.available() and openssl.version().
+   OpenSSL uses the C library's allocator, which Xe threads (thread.start) do not set up: do not call tls, https,
+   pqc or crypt from two Xe threads at the same time. Run concurrent TLS servers as forked processes.
+ - tcp.Conn can carry another transport (fields session, receive, transmit, shutdown); tls uses it, and every tcp
+   reader and writer works on a TLS connection. http.exchange and httpserver.read are split out for https.
+ - Faster programs: the optimizing back end now also compiles main, float conversions, write/writeln, arrays of
+   records and record pointers, string built-ins, math.sqrt (one sqrtsd), division and remainder by constants
+   (multiply and shift), small multiplications (lea) and 19-digit literals. Allocation no longer clears other
+   strings' cached lengths (string building was up to 33x slower).
+ - Faster threads: in worker threads, alloc/free of blocks up to 512 bytes use a per-thread cache without the heap
+   lock (18 threads allocating: 12x faster, 64 threads: 37x). threading.mutex_* are now the futex mutexes of the
+   mutex library instead of a spin lock (5x faster with 18 contending threads). condvar.signal/broadcast and
+   semaphore.release enter the kernel only when a thread is waiting.
+ - Faster compiling: -t N workers take functions from a shared queue and bind only their own; record lookups use an
+   index of type declarations; the constants are made in one pass (write(name) of a variable no longer rescans the
+   program). The compiler builds itself in 1.7 s serially and 0.59 s with -t 18 (2.4.0: 3.0 s and 1.0 s).
+ - Fixed: comparing, joining, searching or printing a string that was never set (an element of a new [N]string
+   array, a field of zeroed memory) crashed; such a string now behaves as "". str.append on a string that is not a
+   builder read a wrong capacity.
+ - Fixed: "var x: int := 3 4" and "return a b" silently ignored the extra tokens; they are errors now.
+ - Fixed: an unterminated string was reported in another file (strings may span lines, so it ran into the next
+   source file); it is now reported where it starts.
+ - Fixed: a top-level global made a library unusable when a parameter (url.join's "base") or a module function
+   (mutex.lock) had the same name. Parameters hide globals in the whole function, and inside a module its own
+   functions and types hide top-level globals of the same name.
+ - Fixed: crypt.digest("SHAKE256", ...) failed; tls.set_min_version accepts "TLSv1.3" as well as "1.3".
+ - Built-in assembler and linker: xe --build writes Linux executables itself (x86-64 and AArch64, static or
+   dynamically linked with xe-link libraries), so building no longer runs as, ld, llvm-mc or ld.lld.
+   compiler/x86asm.xe reads the generated assembly, relaxes the jumps, encodes the instructions (byte for byte what
+   GNU as produces) and writes the ELF image with a symbol table; compiler/arm64asm.xe encodes the AArch64
+   instructions (byte for byte what llvm-mc produces); compiler/floatbits.xe converts float literals with correct
+   rounding. -p win writes the PE executable itself too (KERNEL32 imports, fixed base 0x400000); -p macos* still
+   uses the LLVM tools, and --emit-asm output still assembles with GNU as.
+ - ARM64: xe --build app.xe -p linux-arm64 builds for Linux on AArch64 (Raspberry Pi, ARM servers); on such a
+   machine it is the default, and Xe bootstraps there from bootstrap/xe-seed-arm64.s.gz. The code is the x86-64
+   code translated to AArch64 by compiler/arm64.xe (registers, flags, the x86 stack in x28, barriers where x86
+   ordering is relied on), with platform/linux-arm64/shim.s for the system calls (x86-64 numbers and data layouts
+   are converted) and signals. Hand-written assembly for ARM64 goes between "#arm64" and "#end" lines in an asm
+   block (libraries/linux-arm64/ccall.xel does this for ffi). -p macos-arm64 builds for Apple Silicon (untested).
+   tests/run_arm64_tests.sh runs the test suite with qemu-aarch64 and compares it with the x86-64 output.
+ - Faster code, second round: functions that end in a self call loop without re-entering their first test; each
+   return copies the (short) epilogue; a[i] := a[i] op v computes the address and bounds check once; a bounds
+   check already made for the same array and index in straight-line code is not repeated; caller-saved registers
+   are saved around a call only while their variable is alive; 2.0 * x is x + x; str.append(b, str.number(x))
+   writes the digits straight into b, two at a time without division; x := x / 2 or 3 * x + 1 style branches
+   update x in place.
+ - Tests: tests/crashes/*.xe must stop at run time with the message on their first line (array bounds).
+ - Tests: tests/errors/*.xe must fail to compile with the message on their first line ("// expect: ...");
+   tests/run_tests.sh checks them. New tests cover arithmetic (constant division against idiv), strings, floats,
+   records, control flow, threads, HTTP against a local server and the security libraries (about 420 checks).
+
+WHAT CHANGED IN 2.4.0
+=====================
+ - Parallel builds: xe --build ... -t N (or --threads N, 1 to 64, Linux) checks and generates code on N worker
+   processes. The output is byte-for-byte that of a serial build and errors are reported the same way.
+ - Fixed: inside a module, an unqualified call to the module's own function was type-checked against a top-level
+   function of the same name.
+ - Fixed: bytes.read_file returned zeroed data for files near its buffer size; xe fmt after '"'.
+ - -p win --windows-gui builds Windows GUI programs (no console window).
+ - Releases: a Windows setup .exe with a GUI and a macOS .dmg with Install Xe / Uninstall Xe apps.
 
 WHAT CHANGED IN 2.3.0 (fixes and features from real use)
 =====================
@@ -452,6 +529,13 @@ You can pass multiple .xe files to one build. Put a declaration in one file
 and call it from another:
 
     xe --build main.xe helpers.xe -o app.xee
+
+Big programs build faster in parallel: -t N (or --threads N) checks the
+functions and generates their code on N worker processes (1 to 64; Linux).
+The result is byte-for-byte the same as a serial build, and errors are
+reported the same way:
+
+    xe --build main.xe helpers.xe -o app.xee -t 18
 
 10. Memory, pointers, and cleanup
 ---------------------------------
@@ -946,8 +1030,56 @@ This is a helper module, not an automatic test discovery framework.
 
 A worker entry has signature fn worker(argument: *void): int. The thread
 functions use Linux clone-based runtime support; this is not a portable thread
-pool. A mutex is a spin lock that periodically yields. Keep shared data valid
-until every worker is joined.
+pool. A mutex is the futex mutex of the mutex library: it spins briefly, then
+sleeps in the kernel until it is unlocked. Keep shared data valid until every
+worker is joined.
+
+In worker threads, alloc and free of small blocks (up to 512 bytes) use a
+per-thread cache and do not take the heap lock, so many threads can allocate at
+once. Libraries that call C code through ffi (tls, https, pqc, crypt and other
+OpenSSL users) must not be used by two Xe threads at the same time: the C
+library's allocator is not set up for Xe threads. Use forked processes there.
+
+14.18 tls, https, pqc and crypt (Linux, system OpenSSL)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+These load libssl / libcrypto at run time (openssl.available() says whether
+they were found). Post-quantum algorithms need OpenSSL 3.5 or newer.
+
+    var r: *http.Response := https.get("https://example.com/")
+    if http.ok(r) = 1 { writeln(r.body) } else { writeln(r.status, " ", r.error) }
+    https.post(url, "application/json", body)
+    https.request("PUT", url, "Authorization: Bearer TOKEN\r\n", body)
+    https.trust("ca.pem")              // also trust a private CA or a test certificate
+
+    var ctx: *tls.Context := tls.client()
+    var conn: *tcp.Conn := tls.connect(ctx, "example.com", 443)
+    if tcp.ok(conn) = 0 { writeln(tls.problem()) }
+    writeln(tls.version(conn), " ", tls.group(conn))   // TLSv1.3 X25519MLKEM768
+    tcp.send(conn, "...")              // any tcp function works on a TLS connection
+
+    var server: *tls.Context := tls.server("cert.pem", "key.pem")
+    var listener: int := httpserver.listen(8443)
+    var req: *httpserver.Request := https.next(listener, server)
+    if req.valid = 1 { httpserver.json(req, "{}") }
+
+Certificates and host names are checked unless tls.insecure_client() is used.
+tls.set_groups(ctx, "X25519MLKEM768:X25519") and tls.set_min_version(ctx,
+"1.3") change the key exchange groups and the oldest protocol version.
+
+    var receiver: *pqc.Key := pqc.generate("ML-KEM-768")
+    var sent: *pqc.Encapsulation := pqc.encapsulate(pqc.load_public("ML-KEM-768", pqc.public_key(receiver)))
+    var secret: *bytes.Buffer := pqc.decapsulate(receiver, sent.ciphertext)   // = sent.secret (32 bytes)
+    var box: *bytes.Buffer := crypt.seal("AES-256-GCM", secret, bytes.from_string("data"), bytes.new())
+    var plain: *bytes.Buffer := crypt.open("AES-256-GCM", secret, box, bytes.new())   // null if changed
+
+    var signer: *pqc.Key := pqc.generate("ML-DSA-65")    // also ML-DSA-44/87, SLH-DSA-SHA2-128s, Ed25519
+    var signature: *bytes.Buffer := pqc.sign(signer, message)
+    pqc.verify(pqc.load_public("ML-DSA-65", pqc.public_key(signer)), message, signature)   // 1 when valid
+
+crypt also has digest(name, data) (SHA256, SHA384, SHA512, SHA3-256, SHA3-512,
+SHAKE256), hmac, hkdf, random(count) and same(a, b) (constant-time compare).
+Every call returns null or 0 on failure and problem() says why.
 
 14.17 time
 ~~~~~~~~~~
@@ -1051,8 +1183,9 @@ separate bootstrap step.
   escapes into full Unicode text.
 - The collections map is limited to 128 entries; IntVector and IntStack to
   128 integers.
-- There is no general FFI, SQLite driver, HTTP framework, TLS stack, GUI
-  toolkit, async runtime, regex engine, or GPU backend in this repository.
+- There is no SQLite driver, HTTP framework or async runtime in this
+  repository. TLS, HTTPS and post-quantum cryptography use the system OpenSSL
+  (Linux).
 - CRC-32 is an error-detection checksum, not secure cryptography.
 - Native hardware, pointer, raw syscall, process, and terminal functions can
   crash, block, or alter process behavior when used incorrectly.

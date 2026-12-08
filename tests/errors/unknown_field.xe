@@ -1,0 +1,11 @@
+// expect: record 'P' has no field 'z'
+type P: record
+begin
+    x: int
+end
+
+fn main(): int
+begin
+    var p: P
+    return p.z
+end

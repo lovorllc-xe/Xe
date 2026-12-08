@@ -1,4 +1,4 @@
-// http: HTTP/1.1 client (GET/POST/any method, headers, chunked bodies). Plain http:// only.
+// http: HTTP/1.1 client (GET/POST/any method, headers, chunked bodies). Plain http:// only; `https` adds TLS.
 uses url
 uses tcp
 uses dns
@@ -99,15 +99,21 @@ begin
     fn request(method: string, target: string, headers: string, body: string): *http.Response
     begin
         var u: *url.Url := url.parse(target)
-        if u.scheme != "http" { return empty("only http:// URLs are supported (no TLS)") }
+        if u.scheme != "http" { return empty("http supports http:// URLs; use the https library (uses https) for https://") }
         var address: string := dns.resolve(u.host)
         if str.length(address) = 0 { return empty("cannot resolve host " + u.host) }
         var conn: *tcp.Conn := tcp.connect(address, u.port)
         if tcp.ok(conn) = 0 { return empty("cannot connect to " + u.host + ":" + str.number(u.port)) }
+        return exchange(conn, method, u, headers, body)
+    end
+
+    // Sends one request on an open connection (plain or TLS, see https), reads the response and closes it.
+    fn exchange(conn: *tcp.Conn, method: string, u: *url.Url, headers: string, body: string): *http.Response
+    begin
         var resource: string := u.path
         if str.length(u.query) > 0 { resource := resource + "?" + u.query }
         var hostHeader: string := u.host
-        if u.port != 80 { hostHeader := hostHeader + ":" + str.number(u.port) }
+        if (u.scheme = "http" && u.port != 80) || (u.scheme = "https" && u.port != 443) { hostHeader := hostHeader + ":" + str.number(u.port) }
         var text: string := method + " " + resource + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: xe-http/2.0\r\nAccept: */*\r\nConnection: close\r\n" + headers
         if str.length(body) > 0 || method = "POST" || method = "PUT" { text := text + "Content-Length: " + str.number(str.length(body)) + "\r\n" }
         text := text + "\r\n" + body

@@ -1,0 +1,10 @@
+// expect: error:
+enum Color
+begin
+    red
+end
+
+fn main(): int
+begin
+    return Color.purple
+end

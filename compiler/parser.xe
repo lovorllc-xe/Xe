@@ -560,6 +560,8 @@ begin
                         var valueLine: int := assignment[3]
                         var value: int := expression(source, pool, count, &valuePosition, &valueLine, span[0], owner, 1)
                         if value < 0 { return statementFailure(source, pool, diag.expressionOffset(pool, assignment[2]), "expected an expression after ':='") }
+                        var leftover: [4]int := lexer.scan(source, valuePosition, valueLine)
+                        if leftover[0] != 10 && leftover[0] != token.endKind() && leftover[1] < span[0] && leftover[1] < finish { return statementFailure(source, pool, leftover[1], "unexpected " + diag.quoted(source, leftover[1], leftover[2]) + " after the initial value") }
                         ast.write(pool, id, 6, value)
                     }
                 }
@@ -573,7 +575,11 @@ begin
                         var valuePosition: int := keyword[2]
                         var valueLine: int := keyword[3]
                         var value: int := expression(source, pool, count, &valuePosition, &valueLine, span[0], owner, 1)
-                        if value >= 0 { ast.write(pool, id, 6, value) }
+                        if value >= 0 {
+                            var leftover: [4]int := lexer.scan(source, valuePosition, valueLine)
+                            if leftover[0] != 10 && leftover[0] != token.endKind() && leftover[1] < span[0] && leftover[1] < finish { return statementFailure(source, pool, leftover[1], "unexpected " + diag.quoted(source, leftover[1], leftover[2]) + " after '" + leading + "'") }
+                            ast.write(pool, id, 6, value)
+                        }
                     }
                     else {
                         if (span[2] = ast.branchKind() || span[2] = ast.loopKind()) && leading != "for" {
@@ -948,7 +954,7 @@ begin
                     handled := 1
                 }
                 if handled = 0 && (word = "var" || word = "const") {
-                    return diag.print(source, item[1], "global variables are not supported; declare " + diag.quoted(source, item[1], item[2]) + " inside a function, or use a zero-argument function for a constant")
+                    return diag.print(source, item[1], "a top-level variable is declared with 'global' (global name: int := 0), or declare " + diag.quoted(source, item[1], item[2]) + " inside a function")
                 }
             }
             if handled = 0 {

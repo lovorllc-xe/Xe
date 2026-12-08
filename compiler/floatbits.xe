@@ -1,0 +1,329 @@
+// floatbits: the IEEE 754 double bits of a decimal literal ("3.14159", "1e9", "2.5e-3", "-0.0"), correctly rounded
+// (to nearest, ties to even), for the assembler's .double data. Exact arithmetic on big integers held in 32-bit limbs:
+// value = digits * 10^e. For e >= 0 the integer is formed and its top 54 bits rounded; for e < 0 the quotient
+// digits * 2^k / 10^-e is taken with 56 bits and the remainder decides the rounding.
+module floatbits
+begin
+    type Big: record
+    begin
+        limbs: *[200]int
+        length: int
+    end
+
+    fn make(): *Big
+    begin
+        var b: *Big := alloc(sizeof(Big))
+        b.limbs := alloc(1608)
+        runtime.mem.set(b.limbs, 0, 1608)
+        b.length := 0
+        return b
+    end
+
+    fn release(b: *Big)
+    begin
+        free(b.limbs)
+        free(b)
+    end
+
+    fn trim(b: *Big)
+    begin
+        while b.length > 0 && (*b.limbs)[b.length - 1] = 0 { b.length := b.length - 1 }
+    end
+
+    // b := b * factor + addend (factor, addend < 2^31)
+    fn multiplyAdd(b: *Big, factor: int, addend: int)
+    begin
+        var carry: int := addend
+        var k: int := 0
+        while k < b.length {
+            var v: int := (*b.limbs)[k] * factor + carry
+            (*b.limbs)[k] := v & 4294967295
+            carry := (v >> 32) & 4294967295
+            k := k + 1
+        }
+        if carry != 0 && b.length < 200 {
+            (*b.limbs)[b.length] := carry
+            b.length := b.length + 1
+        }
+    end
+
+    fn bitLength(b: *Big): int
+    begin
+        if b.length = 0 { return 0 }
+        var top: int := (*b.limbs)[b.length - 1]
+        var bits: int := 0
+        while top != 0 {
+            bits := bits + 1
+            top := top >> 1
+        }
+        return (b.length - 1) * 32 + bits
+    end
+
+    fn bit(b: *Big, index: int): int
+    begin
+        var limb: int := index / 32
+        if limb >= b.length || index < 0 { return 0 }
+        return ((*b.limbs)[limb] >> (index % 32)) & 1
+    end
+
+    // 1 when any bit below index is set
+    fn anyBelow(b: *Big, index: int): int
+    begin
+        var k: int := 0
+        while k < index {
+            if bit(b, k) = 1 { return 1 }
+            k := k + 1
+        }
+        return 0
+    end
+
+    fn shiftLeft(b: *Big, count: int)
+    begin
+        var k: int := 0
+        while k < count {
+            multiplyAdd(b, 2, 0)
+            k := k + 1
+        }
+    end
+
+    fn shiftRightOne(b: *Big)
+    begin
+        var k: int := 0
+        while k < b.length {
+            var v: int := (*b.limbs)[k] >> 1
+            if k + 1 < b.length { v := v | (((*b.limbs)[k + 1] & 1) << 31) }
+            (*b.limbs)[k] := v
+            k := k + 1
+        }
+        trim(b)
+    end
+
+    // -1, 0, 1
+    fn compare(x: *Big, y: *Big): int
+    begin
+        if x.length != y.length {
+            if x.length < y.length { return -1 }
+            return 1
+        }
+        var k: int := x.length - 1
+        while k >= 0 {
+            var a: int := (*x.limbs)[k]
+            var c: int := (*y.limbs)[k]
+            if a < c { return -1 }
+            if a > c { return 1 }
+            k := k - 1
+        }
+        return 0
+    end
+
+    // x := x - y (x >= y)
+    fn subtract(x: *Big, y: *Big)
+    begin
+        var borrow: int := 0
+        var k: int := 0
+        while k < x.length {
+            var c: int := 0
+            if k < y.length { c := (*y.limbs)[k] }
+            var v: int := (*x.limbs)[k] - c - borrow
+            borrow := 0
+            if v < 0 {
+                v := v + 4294967296
+                borrow := 1
+            }
+            (*x.limbs)[k] := v
+            k := k + 1
+        }
+        trim(x)
+    end
+
+    fn copy(from: *Big): *Big
+    begin
+        var b: *Big := make()
+        runtime.mem.copy(b.limbs, from.limbs, from.length * 8)
+        b.length := from.length
+        return b
+    end
+
+    // the double with sign, a 54-bit (or wider) integer q scaled by 2^scale, plus a sticky bit for anything below q
+    fn compose(negative: int, q: int, scale: int, sticky: int): int
+    begin
+        // q has 54..56 bits: reduce to 54 keeping the sticky bits
+        var mantissa: int := q
+        var exponent: int := scale
+        var lost: int := sticky
+        while mantissa >= 18014398509481984 {
+            if (mantissa & 1) = 1 { lost := 1 }
+            mantissa := mantissa >> 1
+            exponent := exponent + 1
+        }
+        while mantissa < 9007199254740992 && mantissa != 0 {
+            mantissa := mantissa << 1
+            exponent := exponent - 1
+        }
+        // mantissa: 54 bits (2^53 .. 2^54-1); round away the lowest
+        var roundBit: int := mantissa & 1
+        mantissa := mantissa >> 1
+        exponent := exponent + 1
+        if roundBit = 1 && (lost = 1 || (mantissa & 1) = 1) {
+            mantissa := mantissa + 1
+            if mantissa = 9007199254740992 {
+                mantissa := mantissa >> 1
+                exponent := exponent + 1
+            }
+        }
+        // value = mantissa * 2^exponent with mantissa in [2^52, 2^53): biased exponent 1023 + 52 + exponent
+        var biased: int := 1075 + exponent
+        var sign: int := 0
+        if negative = 1 { sign := -9223372036854775807 - 1 }
+        if biased >= 2047 { return sign | 9218868437227405312 }
+        if biased <= 0 {
+            // subnormal: shift into place (rounding again; good enough for literals this small)
+            var shiftBy: int := 1 - biased
+            if shiftBy > 53 { return sign }
+            var half: int := 0
+            if shiftBy > 0 { half := (mantissa >> (shiftBy - 1)) & 1 }
+            mantissa := mantissa >> shiftBy
+            if half = 1 { mantissa := mantissa + 1 }
+            return sign | mantissa
+        }
+        return sign | (biased << 52) | (mantissa & 4503599627370495)
+    end
+
+    fn bits(text: string): int
+    begin
+        var size: int := str.length(text)
+        var position: int := 0
+        var negative: int := 0
+        if size > 0 && (str.char(text, 0) = 45 || str.char(text, 0) = 43) {
+            if str.char(text, 0) = 45 { negative := 1 }
+            position := 1
+        }
+        var digits: *Big := make()
+        var exponent: int := 0
+        var fraction: int := 0
+        var significant: int := 0
+        var dropped: int := 0
+        while position < size && str.char(text, position) != 101 && str.char(text, position) != 69 {
+            var c: int := str.char(text, position)
+            if c = 46 { fraction := 1 }
+            else {
+                if c >= 48 && c <= 57 && c != 95 {
+                    // more than 800 significant digits cannot change a double: count them as zeros
+                    if significant < 800 {
+                        if digits.length = 0 { digits.length := 1 }
+                        multiplyAdd(digits, 10, c - 48)
+                        trim(digits)
+                        if digits.length > 0 || c != 48 { significant := significant + 1 }
+                        if fraction = 1 { exponent := exponent - 1 }
+                    }
+                    else {
+                        if c != 48 { dropped := 1 }
+                        if fraction = 0 { exponent := exponent + 1 }
+                    }
+                }
+            }
+            position := position + 1
+        }
+        if position < size {
+            position := position + 1
+            var sign: int := 1
+            if position < size && (str.char(text, position) = 45 || str.char(text, position) = 43) {
+                if str.char(text, position) = 45 { sign := -1 }
+                position := position + 1
+            }
+            var e: int := 0
+            while position < size {
+                var c: int := str.char(text, position)
+                if c >= 48 && c <= 57 && e < 100000 { e := e * 10 + c - 48 }
+                position := position + 1
+            }
+            exponent := exponent + sign * e
+        }
+        trim(digits)
+        if digits.length = 0 {
+            release(digits)
+            if negative = 1 { return -9223372036854775807 - 1 }
+            return 0
+        }
+        if exponent > 400 {
+            release(digits)
+            return compose(negative, 9007199254740992, 2000, 0)
+        }
+        if exponent < -800 {
+            release(digits)
+            return compose(negative, 0, 0, 0)
+        }
+        var result: int := 0
+        if exponent >= 0 {
+            var k: int := 0
+            while k < exponent {
+                multiplyAdd(digits, 10, 0)
+                k := k + 1
+            }
+            var length: int := bitLength(digits)
+            if length <= 63 {
+                result := compose(negative, value63(digits), 0, dropped)
+            }
+            else {
+                var shiftBy: int := length - 56
+                var q: int := 0
+                var b: int := length - 1
+                while b >= shiftBy {
+                    q := (q << 1) | bit(digits, b)
+                    b := b - 1
+                }
+                result := compose(negative, q, shiftBy, anyBelow(digits, shiftBy) | dropped)
+            }
+        }
+        else {
+            var divisor: *Big := make()
+            divisor.length := 1
+            (*divisor.limbs)[0] := 1
+            var k: int := 0
+            while k < 0 - exponent {
+                multiplyAdd(divisor, 10, 0)
+                k := k + 1
+            }
+            // numerator := digits * 2^shift with a quotient of 56..57 bits
+            var shiftBy: int := 57 + bitLength(divisor) - bitLength(digits)
+            // a numerator far larger than the divisor: scale the divisor up instead (scale = -shiftBy > 0)
+            if shiftBy < 0 { shiftLeft(divisor, 0 - shiftBy) }
+            else { shiftLeft(digits, shiftBy) }
+            // long division, quotient bits from the top
+            var span: int := bitLength(digits) - bitLength(divisor)
+            var q: int := 0
+            if span >= 0 {
+                var shifted: *Big := copy(divisor)
+                shiftLeft(shifted, span)
+                var i: int := span
+                while i >= 0 {
+                    q := q << 1
+                    if compare(digits, shifted) >= 0 {
+                        subtract(digits, shifted)
+                        q := q | 1
+                    }
+                    shiftRightOne(shifted)
+                    i := i - 1
+                }
+                release(shifted)
+            }
+            var sticky: int := dropped
+            if digits.length > 0 { sticky := 1 }
+            result := compose(negative, q, 0 - shiftBy, sticky)
+            release(divisor)
+        }
+        release(digits)
+        return result
+    end
+
+    fn value63(b: *Big): int
+    begin
+        var v: int := 0
+        var k: int := b.length - 1
+        while k >= 0 {
+            v := (v << 32) | (*b.limbs)[k]
+            k := k - 1
+        }
+        return v
+    end
+end

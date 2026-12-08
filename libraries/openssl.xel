@@ -1,0 +1,102 @@
+// openssl: loads the system OpenSSL (libssl / libcrypto 3.x or 4.x) at run time for tls, https and pqc.
+//
+//     if openssl.available() = 0 { writeln(openssl.problem()) }
+//     writeln(openssl.version())                  // "OpenSSL 3.5.0 8 Apr 2025"
+//
+// Nothing is linked at build time: a program that uses these libraries starts even where OpenSSL is missing, and
+// openssl.available() tells it. Post-quantum algorithms (ML-KEM, ML-DSA, SLH-DSA, the X25519MLKEM768 TLS group)
+// need OpenSSL 3.5 or newer. Linux only for now (Windows and macOS need a bundled OpenSSL).
+uses ffi
+uses cstr
+
+module openssl
+begin
+    global ssl_handle: int := 0
+    global crypto_handle: int := 0
+    global tried: int := 0
+    global load_problem: string := ""
+
+    // Loads libssl and the libcrypto of the same version; 1 when they are there.
+    fn available(): int
+    begin
+        if tried = 1 { return ssl_handle != 0 && crypto_handle != 0 }
+        tried := 1
+        var versions: [3]string
+        versions[0] := ".so.4"
+        versions[1] := ".so.3"
+        versions[2] := ".so"
+        var index: int := 0
+        while index < 3 && ssl_handle = 0 {
+            var crypto: int := ffi.library("libcrypto" + versions[index])
+            if crypto != 0 {
+                var ssl: int := ffi.library("libssl" + versions[index])
+                if ssl != 0 {
+                    ssl_handle := ssl
+                    crypto_handle := crypto
+                }
+            }
+            index := index + 1
+        }
+        if ssl_handle = 0 {
+            load_problem := "OpenSSL (libssl.so.3 or newer) is not installed"
+            return 0
+        }
+        return 1
+    end
+
+    // Why available() is 0 ("" when it is not).
+    fn problem(): string
+    begin
+        return load_problem
+    end
+
+    // The address of a libssl function (0 when missing).
+    fn ssl(name: string): int
+    begin
+        if available() = 0 { return 0 }
+        return ffi.symbol(ssl_handle, name)
+    end
+
+    // The address of a libcrypto function (0 when missing).
+    fn crypto(name: string): int
+    begin
+        if available() = 0 { return 0 }
+        return ffi.symbol(crypto_handle, name)
+    end
+
+    // "OpenSSL 3.5.0 8 Apr 2025" ("" when OpenSSL is missing).
+    fn version(): string
+    begin
+        var f: int := crypto("OpenSSL_version")
+        if f = 0 { return "" }
+        return text_at(ffi.call1(f, 0))
+    end
+
+    // The C string at an address as an Xe string ("" for 0).
+    fn text_at(address: int): string
+    begin
+        if address = 0 { return "" }
+        return cstr.from_pointer(cast.ptr(address), 4096)
+    end
+
+    // The oldest error OpenSSL has queued, as text, and clears the queue ("" when there is none).
+    fn last_error(): string
+    begin
+        var get: int := crypto("ERR_get_error")
+        if get = 0 { return "" }
+        var code: int := ffi.call0(get)
+        if code = 0 { return "" }
+        var buffer: *void := ffi.block(256)
+        ffi.call3(crypto("ERR_error_string_n"), code, cast.addr(buffer), 256)
+        var message: string := cstr.from_pointer(buffer, 256)
+        free(buffer)
+        ffi.call0(crypto("ERR_clear_error"))
+        return message
+    end
+
+    fn clear_errors()
+    begin
+        var f: int := crypto("ERR_clear_error")
+        if f != 0 { ffi.call0(f) }
+    end
+end

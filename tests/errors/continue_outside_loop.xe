@@ -1,0 +1,6 @@
+// expect: 'continue' can only be used inside a 'while' or 'for' loop
+fn main(): int
+begin
+    continue
+    return 0
+end

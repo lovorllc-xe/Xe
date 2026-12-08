@@ -1,0 +1,10 @@
+// expect: 'two' expects 2 arguments but 1 were given
+fn two(a: int, b: int): int
+begin
+    return a + b
+end
+
+fn main(): int
+begin
+    return two(1)
+end

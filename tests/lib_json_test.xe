@@ -1,0 +1,29 @@
+// json (the map-based library): \u escapes with surrogate pairs, control characters round trip.
+uses json
+uses collections
+
+fn main(): int
+begin
+    var bad: int := 0
+    var m: *collections.Map := json.parse("{\"t\":\"\\u273b \\u00e9 \\ud83d\\ude00\",\"k\":1}")
+    var at: int := 0
+    var t: string := json.parse_string(json.get_raw(m, "t"), &at)
+    if str.length(t) != 3 + 1 + 2 + 1 + 4 || json.get_raw(m, "k") != "1" {
+        writeln("FAIL json \\u escapes: ", t)
+        bad := bad + 1
+    }
+    var q: string := json.quote("a" + str.fromchar(27) + "b")
+    var back: int := 0
+    if q != "\"a\\u001bb\"" || json.parse_string(q, &back) != "a" + str.fromchar(27) + "b" {
+        writeln("FAIL json control round trip: ", q)
+        bad := bad + 1
+    }
+    var wrong: int := 0
+    json.parse_string("\"\\u12g4\"", &wrong)
+    if wrong != -1 {
+        writeln("FAIL json bad escape accepted")
+        bad := bad + 1
+    }
+    if bad = 0 { writeln("json: 3 passed") }
+    return bad
+end

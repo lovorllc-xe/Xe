@@ -65,6 +65,10 @@ begin
             var escaped: int := 0
             while index < size && closed = 0 {
                 value := str.char(source, index)
+                // a string never runs into the next source file (its "// xelang-" marker line): report it unterminated
+                if value = 10 && index + 10 < size && str.char(source, index + 1) = 47 && spanIs(source, index + 1, index + 10, "// xelang") = 1 {
+                    return token.make(token.errorKind(), first, index, row)
+                }
                 if value = 10 { row := row + 1 }
                 if escaped = 1 { escaped := 0 }
                 else {

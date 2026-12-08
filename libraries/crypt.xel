@@ -1,0 +1,250 @@
+// crypt: symmetric encryption, hashing, key derivation and secure random bytes from the system OpenSSL.
+// Symmetric 256-bit keys stay strong against quantum computers, so pair these with a pqc key exchange.
+//
+//     var key: *bytes.Buffer := crypt.random(32)                       // or a pqc shared secret / crypt.hkdf output
+//     var box: *bytes.Buffer := crypt.seal("AES-256-GCM", key, bytes.from_string("secret"), bytes.from_string("v1"))
+//     var plain: *bytes.Buffer := crypt.open("AES-256-GCM", key, box, bytes.from_string("v1"))   // null if tampered
+//     writeln(bytes.hex(crypt.digest("SHA3-256", bytes.from_string("abc"))))
+//     var k: *bytes.Buffer := crypt.hkdf("SHA256", secret, salt, bytes.from_string("my app v1"), 32)
+//
+// seal output: 12-byte random nonce, ciphertext, 16-byte tag. Algorithms: "AES-256-GCM", "ChaCha20-Poly1305".
+// Digests: "SHA256", "SHA384", "SHA512", "SHA3-256", "SHA3-512", "SHAKE256" (32 bytes), ... Failures return null.
+uses openssl
+uses ffi
+uses bytes
+
+module crypt
+begin
+    global last_problem: string := ""
+
+    fn problem(): string
+    begin
+        return last_problem
+    end
+
+    fn fail(message: string): int
+    begin
+        var detail: string := openssl.last_error()
+        if str.length(detail) > 0 { last_problem := message + " (" + detail + ")" }
+        else { last_problem := message }
+        return 0
+    end
+
+    fn ready(): int
+    begin
+        last_problem := ""
+        if openssl.available() = 0 { return fail(openssl.problem()) }
+        openssl.clear_errors()
+        return 1
+    end
+
+    fn sized(size: int): *bytes.Buffer
+    begin
+        var result: *bytes.Buffer := bytes.new()
+        bytes.reserve(result, size + 1)
+        result.size := size
+        return result
+    end
+
+    fn address(buffer: *bytes.Buffer): int
+    begin
+        return cast.addr(buffer.data)
+    end
+
+    // count cryptographically secure random bytes.
+    fn random(count: int): *bytes.Buffer
+    begin
+        if ready() = 0 { return null }
+        var result: *bytes.Buffer := sized(count)
+        if ffi.int32(ffi.call2(openssl.crypto("RAND_bytes"), address(result), count)) != 1 {
+            fail("no random bytes")
+            return null
+        }
+        return result
+    end
+
+    // The hash of data with a digest such as "SHA256" or "SHA3-256".
+    fn digest(name: string, data: *bytes.Buffer): *bytes.Buffer
+    begin
+        if data = null || ready() = 0 { return null }
+        var md: int := ffi.call3(openssl.crypto("EVP_MD_fetch"), 0, ffi.cstr(name), 0)
+        if md = 0 {
+            fail("unknown digest " + name)
+            return null
+        }
+        var context: int := ffi.call0(openssl.crypto("EVP_MD_CTX_new"))
+        var result: *bytes.Buffer := sized(64)
+        var size: *void := ffi.block(8)
+        var done: int := 0
+        if ffi.int32(ffi.call3(openssl.crypto("EVP_DigestInit_ex"), context, md, 0)) = 1 && ffi.int32(ffi.call3(openssl.crypto("EVP_DigestUpdate"), context, address(data), data.size)) = 1 {
+            // extendable-output digests (SHAKE128/256, EVP_MD_FLAG_XOF) give 32 bytes
+            if (ffi.call1(openssl.crypto("EVP_MD_get_flags"), md) & 2) != 0 {
+                done := ffi.int32(ffi.call3(openssl.crypto("EVP_DigestFinalXOF"), context, address(result), 32))
+                ffi.put32(size, 0, 32)
+            }
+            else { done := ffi.int32(ffi.call3(openssl.crypto("EVP_DigestFinal_ex"), context, address(result), cast.addr(size))) }
+        }
+        result.size := ffi.get32(size, 0)
+        free(size)
+        ffi.call1(openssl.crypto("EVP_MD_CTX_free"), context)
+        ffi.call1(openssl.crypto("EVP_MD_free"), md)
+        if done != 1 {
+            fail("digest " + name + " failed")
+            return null
+        }
+        return result
+    end
+
+    // HMAC of data with a key ("SHA256", "SHA3-256", ...).
+    fn hmac(name: string, key: *bytes.Buffer, data: *bytes.Buffer): *bytes.Buffer
+    begin
+        if key = null || data = null || ready() = 0 { return null }
+        var md: int := ffi.call3(openssl.crypto("EVP_MD_fetch"), 0, ffi.cstr(name), 0)
+        if md = 0 {
+            fail("unknown digest " + name)
+            return null
+        }
+        var result: *bytes.Buffer := sized(64)
+        var size: *void := ffi.block(8)
+        var out: int := ffi.call8(openssl.crypto("HMAC"), md, address(key), key.size, address(data), data.size, address(result), cast.addr(size), 0)
+        result.size := ffi.get32(size, 0)
+        ffi.call1(openssl.crypto("EVP_MD_free"), md)
+        free(size)
+        if out = 0 {
+            fail("cannot compute HMAC-" + name)
+            return null
+        }
+        return result
+    end
+
+    // HKDF (RFC 5869): length bytes of key material from a secret, a salt (may be empty) and context info.
+    fn hkdf(name: string, secret: *bytes.Buffer, salt: *bytes.Buffer, info: *bytes.Buffer, length: int): *bytes.Buffer
+    begin
+        if secret = null || ready() = 0 { return null }
+        // EVP_PKEY_HKDF = NID_hkdf = 1036
+        var ctx: int := ffi.call2(openssl.crypto("EVP_PKEY_CTX_new_id"), 1036, 0)
+        var md: int := ffi.call3(openssl.crypto("EVP_MD_fetch"), 0, ffi.cstr(name), 0)
+        var result: *bytes.Buffer := sized(length)
+        var size: *void := ffi.block(8)
+        ffi.put64(size, 0, length)
+        var ok: int := 0
+        if ctx != 0 && md != 0 && ffi.int32(ffi.call1(openssl.crypto("EVP_PKEY_derive_init"), ctx)) = 1 {
+            ok := ffi.int32(ffi.call2(openssl.crypto("EVP_PKEY_CTX_set_hkdf_md"), ctx, md))
+            if ok = 1 && salt != null && salt.size > 0 { ok := ffi.int32(ffi.call3(openssl.crypto("EVP_PKEY_CTX_set1_hkdf_salt"), ctx, address(salt), salt.size)) }
+            if ok = 1 { ok := ffi.int32(ffi.call3(openssl.crypto("EVP_PKEY_CTX_set1_hkdf_key"), ctx, address(secret), secret.size)) }
+            if ok = 1 && info != null && info.size > 0 { ok := ffi.int32(ffi.call3(openssl.crypto("EVP_PKEY_CTX_add1_hkdf_info"), ctx, address(info), info.size)) }
+            if ok = 1 { ok := ffi.int32(ffi.call3(openssl.crypto("EVP_PKEY_derive"), ctx, address(result), cast.addr(size))) }
+        }
+        if ctx != 0 { ffi.call1(openssl.crypto("EVP_PKEY_CTX_free"), ctx) }
+        if md != 0 { ffi.call1(openssl.crypto("EVP_MD_free"), md) }
+        free(size)
+        if ok != 1 {
+            fail("HKDF-" + name + " failed")
+            return null
+        }
+        return result
+    end
+
+    fn cipher(name: string): int
+    begin
+        return ffi.call3(openssl.crypto("EVP_CIPHER_fetch"), 0, ffi.cstr(name), 0)
+    end
+
+    // Encrypts and authenticates plaintext with a 32-byte key; aad is authenticated but not encrypted (may be
+    // null). Returns nonce + ciphertext + tag.
+    fn seal(algorithm: string, key: *bytes.Buffer, plaintext: *bytes.Buffer, aad: *bytes.Buffer): *bytes.Buffer
+    begin
+        if key = null || plaintext = null || ready() = 0 { return null }
+        if key.size != 32 {
+            last_problem := algorithm + " needs a 32-byte key"
+            return null
+        }
+        var kind: int := cipher(algorithm)
+        if kind = 0 {
+            fail("unknown cipher " + algorithm)
+            return null
+        }
+        var nonce: *bytes.Buffer := random(12)
+        var result: *bytes.Buffer := sized(12 + plaintext.size + 16)
+        runtime.mem.copy(result.data, nonce.data, 12)
+        var ctx: int := ffi.call0(openssl.crypto("EVP_CIPHER_CTX_new"))
+        var written: *void := ffi.block(8)
+        var ok: int := ffi.int32(ffi.call5(openssl.crypto("EVP_EncryptInit_ex2"), ctx, kind, address(key), address(nonce), 0))
+        if ok = 1 && aad != null && aad.size > 0 { ok := ffi.int32(ffi.call5(openssl.crypto("EVP_EncryptUpdate"), ctx, 0, cast.addr(written), address(aad), aad.size)) }
+        var total: int := 0
+        if ok = 1 && plaintext.size > 0 {
+            ok := ffi.int32(ffi.call5(openssl.crypto("EVP_EncryptUpdate"), ctx, address(result) + 12, cast.addr(written), address(plaintext), plaintext.size))
+            total := ffi.get32(written, 0)
+        }
+        if ok = 1 {
+            ok := ffi.int32(ffi.call3(openssl.crypto("EVP_EncryptFinal_ex"), ctx, address(result) + 12 + total, cast.addr(written)))
+            total := total + ffi.get32(written, 0)
+        }
+        // EVP_CTRL_AEAD_GET_TAG = 0x10
+        if ok = 1 { ok := ffi.int32(ffi.call4(openssl.crypto("EVP_CIPHER_CTX_ctrl"), ctx, 16, 16, address(result) + 12 + total)) }
+        ffi.call1(openssl.crypto("EVP_CIPHER_CTX_free"), ctx)
+        ffi.call1(openssl.crypto("EVP_CIPHER_free"), kind)
+        free(written)
+        if ok != 1 {
+            fail(algorithm + " encryption failed")
+            return null
+        }
+        result.size := 12 + total + 16
+        return result
+    end
+
+    // Decrypts what seal made; null when the key is wrong or anything (including aad) was changed.
+    fn open(algorithm: string, key: *bytes.Buffer, box: *bytes.Buffer, aad: *bytes.Buffer): *bytes.Buffer
+    begin
+        if key = null || box = null || ready() = 0 { return null }
+        if key.size != 32 || box.size < 28 {
+            last_problem := "wrong key size or a box too short"
+            return null
+        }
+        var kind: int := cipher(algorithm)
+        if kind = 0 {
+            fail("unknown cipher " + algorithm)
+            return null
+        }
+        var length: int := box.size - 28
+        var result: *bytes.Buffer := sized(length + 16)
+        var ctx: int := ffi.call0(openssl.crypto("EVP_CIPHER_CTX_new"))
+        var written: *void := ffi.block(8)
+        var ok: int := ffi.int32(ffi.call5(openssl.crypto("EVP_DecryptInit_ex2"), ctx, kind, address(key), address(box), 0))
+        // EVP_CTRL_AEAD_SET_TAG = 0x11
+        if ok = 1 { ok := ffi.int32(ffi.call4(openssl.crypto("EVP_CIPHER_CTX_ctrl"), ctx, 17, 16, address(box) + 12 + length)) }
+        if ok = 1 && aad != null && aad.size > 0 { ok := ffi.int32(ffi.call5(openssl.crypto("EVP_DecryptUpdate"), ctx, 0, cast.addr(written), address(aad), aad.size)) }
+        var total: int := 0
+        if ok = 1 && length > 0 {
+            ok := ffi.int32(ffi.call5(openssl.crypto("EVP_DecryptUpdate"), ctx, address(result), cast.addr(written), address(box) + 12, length))
+            total := ffi.get32(written, 0)
+        }
+        if ok = 1 {
+            ok := ffi.int32(ffi.call3(openssl.crypto("EVP_DecryptFinal_ex"), ctx, address(result) + total, cast.addr(written)))
+            total := total + ffi.get32(written, 0)
+        }
+        ffi.call1(openssl.crypto("EVP_CIPHER_CTX_free"), ctx)
+        ffi.call1(openssl.crypto("EVP_CIPHER_free"), kind)
+        free(written)
+        openssl.clear_errors()
+        if ok != 1 {
+            last_problem := "authentication failed: wrong key or the data was changed"
+            return null
+        }
+        result.size := total
+        return result
+    end
+
+    // Compares two buffers in time that does not depend on where they differ (for MACs and tokens).
+    fn same(a: *bytes.Buffer, b: *bytes.Buffer): int
+    begin
+        if a = null || b = null || a.size != b.size { return 0 }
+        var difference: int := 0
+        var index: int := 0
+        while index < a.size {
+            difference := difference | (bytes.get(a, index) ^ bytes.get(b, index))
+            index := index + 1
+        }
+        return difference = 0
+    end
+end

@@ -1,0 +1,90 @@
+// https: HTTP/1.1 over TLS (and plain http://), with certificate checking and post-quantum key exchange (see tls).
+//
+//     var r: *http.Response := https.get("https://example.com/")
+//     if http.ok(r) = 1 { writeln(r.body) } else { writeln(r.status, " ", r.error) }
+//     https.post("https://api.example.com/items", "application/json", "{\"name\":\"xe\"}")
+//     https.request("PUT", url, "Authorization: Bearer TOKEN\r\n", body)
+//
+// http:// URLs work too (no TLS), so one library covers both. Responses are http.Response records.
+// Servers:
+//     var ctx: *tls.Context := tls.server("cert.pem", "key.pem")
+//     var server: int := httpserver.listen(8443)
+//     var req: *httpserver.Request := https.next(server, ctx)    // then httpserver.respond(req, ...) as usual
+uses http
+uses httpserver
+uses tls
+uses tcp
+uses dns
+uses url
+
+module https
+begin
+    global client_context: *tls.Context := null
+    global extra_ca: string := ""
+
+    // The shared client context (system trust store plus any https.trust file).
+    fn context(): *tls.Context
+    begin
+        if client_context = null {
+            client_context := tls.client()
+            if str.length(extra_ca) > 0 { tls.trust(client_context, extra_ca) }
+        }
+        return client_context
+    end
+
+    // Also trust the certificates in this PEM file for every later request (a private CA or a test server).
+    fn trust(caFile: string): int
+    begin
+        extra_ca := caFile
+        if client_context != null { return tls.trust(client_context, caFile) }
+        return 1
+    end
+
+    // Use this client context for later requests (for example one made with tls.set_groups or tls.trust).
+    fn use_context(ctx: *tls.Context)
+    begin
+        client_context := ctx
+    end
+
+    // headers: extra header lines, each ending with \r\n (may be empty).
+    fn request(method: string, target: string, headers: string, body: string): *http.Response
+    begin
+        var u: *url.Url := url.parse(target)
+        if u.scheme = "http" { return http.request(method, target, headers, body) }
+        if u.scheme != "https" { return http.empty("unsupported URL scheme '" + u.scheme + "'") }
+        var ctx: *tls.Context := context()
+        if tls.ok(ctx) = 0 { return http.empty(tls.problem()) }
+        var conn: *tcp.Conn := tls.connect(ctx, u.host, u.port)
+        if tcp.ok(conn) = 0 { return http.empty(tls.problem()) }
+        return http.exchange(conn, method, u, headers, body)
+    end
+
+    fn get(target: string): *http.Response
+    begin
+        return request("GET", target, "", "")
+    end
+
+    fn post(target: string, contentType: string, body: string): *http.Response
+    begin
+        return request("POST", target, "Content-Type: " + contentType + "\r\n", body)
+    end
+
+    fn put(target: string, contentType: string, body: string): *http.Response
+    begin
+        return request("PUT", target, "Content-Type: " + contentType + "\r\n", body)
+    end
+
+    fn delete(target: string): *http.Response
+    begin
+        return request("DELETE", target, "", "")
+    end
+
+    // Server side: accepts the next connection, runs the TLS handshake and reads the request. A failed handshake
+    // gives a request with valid = 0 (answer nothing; just call next again).
+    fn next(server: int, ctx: *tls.Context): *httpserver.Request
+    begin
+        var conn: *tcp.Conn := tcp.accept(server)
+        if tls.accept(ctx, conn) = 0 { return httpserver.read(tcp.wrap(-1)) }
+        return httpserver.read(conn)
+    end
+end

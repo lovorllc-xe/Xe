@@ -1,0 +1,10 @@
+// expect: 'a' has type 'int', but the value has type 'void'
+fn nothing()
+begin
+end
+
+fn main(): int
+begin
+    var a: int := nothing()
+    return a
+end

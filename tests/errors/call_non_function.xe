@@ -1,0 +1,6 @@
+// expect: call to undefined function 'a'
+fn main(): int
+begin
+    var a: int := 1
+    return a(2)
+end

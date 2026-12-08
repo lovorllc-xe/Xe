@@ -1,7 +1,11 @@
 // tcp: IPv4 TCP clients and servers with buffered line reading.
+// A connection can carry another transport on top of the socket (tls does this): `session` is its handle and
+// `receive` / `transmit` / `shutdown` are functions fn(session: int, data: *void, size: int): int (shutdown gets
+// size 0). Every read and write of the connection then goes through them.
 uses ip
 uses bytes
 uses cstr
+uses func
 
 module tcp
 begin
@@ -11,16 +15,38 @@ begin
         buffer: *bytes.Buffer
         start: int
         closed: int
+        session: int
+        receive: *void
+        transmit: *void
+        shutdown: *void
     end
 
     fn wrap(fd: int): *tcp.Conn
     begin
-        var c: *tcp.Conn := alloc(32)
+        var c: *tcp.Conn := alloc(sizeof(tcp.Conn))
         c.fd := fd
         c.buffer := bytes.new()
         c.start := 0
         c.closed := 0
+        c.session := 0
+        c.receive := null
+        c.transmit := null
+        c.shutdown := null
         return c
+    end
+
+    // Sends size bytes at data (through the connection's transport when it has one); returns the count or <= 0.
+    fn write_raw(c: *tcp.Conn, data: *void, size: int): int
+    begin
+        if c.session != 0 { return func.call3(c.transmit, c.session, cast.addr(data), size) }
+        return syscall.invoke6(44, c.fd, data, size, 16384, 0, 0)
+    end
+
+    // Reads up to size bytes into data; returns the count, 0 at the end of the stream or < 0 on an error.
+    fn read_raw(c: *tcp.Conn, data: *void, size: int): int
+    begin
+        if c.session != 0 { return func.call3(c.receive, c.session, cast.addr(data), size) }
+        return syscall.invoke3(0, c.fd, data, size)
     end
 
     // Connects to a dotted IPv4 address; returns a connection with fd < 0 on failure.
@@ -89,7 +115,7 @@ begin
         var sent: int := 0
         var data: *void := cstr.pointer(text)
         while sent < size {
-            var n: int := syscall.invoke6(44, c.fd, data + sent, size - sent, 16384, 0, 0)
+            var n: int := write_raw(c, data + sent, size - sent)
             if n <= 0 { return 0 }
             sent := sent + n
         }
@@ -100,7 +126,7 @@ begin
     begin
         var sent: int := 0
         while sent < data.size {
-            var n: int := syscall.invoke6(44, c.fd, data.data + sent, data.size - sent, 16384, 0, 0)
+            var n: int := write_raw(c, data.data + sent, data.size - sent)
             if n <= 0 { return 0 }
             sent := sent + n
         }
@@ -115,7 +141,7 @@ begin
             c.start := 0
         }
         bytes.reserve(c.buffer, c.buffer.size + 65536)
-        var n: int := syscall.invoke3(0, c.fd, c.buffer.data + c.buffer.size, 65536)
+        var n: int := read_raw(c, c.buffer.data + c.buffer.size, 65536)
         if n <= 0 {
             c.closed := 1
             return 0
@@ -168,6 +194,10 @@ begin
 
     fn close(c: *tcp.Conn)
     begin
+        if c.session != 0 {
+            func.call3(c.shutdown, c.session, 0, 0)
+            c.session := 0
+        }
         if c.fd >= 0 { syscall.invoke3(3, c.fd, 0, 0) }
         c.fd := -1
         c.closed := 1

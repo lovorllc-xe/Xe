@@ -1,0 +1,10 @@
+// expect: argument 1 of 'takes' must be 'int', but this is 'string'
+fn takes(a: int): int
+begin
+    return a
+end
+
+fn main(): int
+begin
+    return takes("text")
+end

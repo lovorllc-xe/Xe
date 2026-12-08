@@ -1,0 +1,7 @@
+// expect: cannot find library 'no_such_library_xyz' (searched next to the file a
+uses no_such_library_xyz
+
+fn main(): int
+begin
+    return 0
+end

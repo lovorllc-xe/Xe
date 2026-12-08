@@ -1,0 +1,329 @@
+// crypt, pqc, tls and https against known answers and a local TLS 1.3 server (tests/fixtures/tls-*.pem, a
+// self-signed localhost certificate valid until 2126). Needs the system OpenSSL 3.5 or newer; without it the test
+// says so and passes, so machines without OpenSSL can still run the suite.
+uses crypt
+uses pqc
+uses https
+uses intmap
+uses strings
+
+type Server: record
+begin
+    fd: int
+    ctx: *tls.Context
+    served: int
+    groups: string
+end
+
+global failures: int := 0
+global checks: int := 0
+
+fn expect(name: string, ok: int)
+begin
+    checks := checks + 1
+    if ok = 0 {
+        writeln("FAIL ", name)
+        failures := failures + 1
+    }
+end
+
+fn hexOf(text: string): string
+begin
+    return bytes.hex(bytes.from_string(text))
+end
+
+fn repeat(value: int, count: int): *bytes.Buffer
+begin
+    var buffer: *bytes.Buffer := bytes.new()
+    for i := 1 to count { bytes.push(buffer, value) }
+    return buffer
+end
+
+fn counting(first: int, count: int): *bytes.Buffer
+begin
+    var buffer: *bytes.Buffer := bytes.new()
+    for i := 0 to count - 1 { bytes.push(buffer, first + i) }
+    return buffer
+end
+
+fn fixture(name: string): string
+begin
+    if str.length(file.read("tests/fixtures/" + name)) > 0 { return "tests/fixtures/" + name }
+    return "fixtures/" + name
+end
+
+fn digests()
+begin
+    var abc: *bytes.Buffer := bytes.from_string("abc")
+    expect("sha256 abc", bytes.hex(crypt.digest("SHA256", abc)) = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    expect("sha256 empty", bytes.hex(crypt.digest("SHA256", bytes.new())) = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    expect("sha384 abc", bytes.hex(crypt.digest("SHA384", abc)) = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+    expect("sha512 abc", bytes.hex(crypt.digest("SHA512", abc)) = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+    expect("sha3-256 abc", bytes.hex(crypt.digest("SHA3-256", abc)) = "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
+    expect("sha3-512 size", crypt.digest("SHA3-512", abc).size = 64)
+    expect("shake256 abc", bytes.hex(crypt.digest("SHAKE256", abc)) = "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739")
+    expect("unknown digest", crypt.digest("NOPE-1", abc) = null && str.length(crypt.problem()) > 0)
+    var million: *bytes.Buffer := repeat(97, 1000000)
+    expect("sha256 million a", bytes.hex(crypt.digest("SHA256", million)) = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+    // RFC 4231 test case 2 and the classic quick-brown-fox HMAC
+    expect("hmac rfc4231 #2", bytes.hex(crypt.hmac("SHA256", bytes.from_string("Jefe"), bytes.from_string("what do ya want for nothing?"))) = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    expect("hmac fox", bytes.hex(crypt.hmac("SHA256", bytes.from_string("key"), bytes.from_string("The quick brown fox jumps over the lazy dog"))) = "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")
+    // RFC 5869 test case 1
+    var okm: *bytes.Buffer := crypt.hkdf("SHA256", repeat(11, 22), counting(0, 13), counting(240, 10), 42)
+    expect("hkdf rfc5869 #1", bytes.hex(okm) = "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+    expect("hkdf length", crypt.hkdf("SHA256", repeat(1, 32), bytes.new(), bytes.from_string("x"), 100).size = 100)
+    expect("hex helper", hexOf("Xe") = "5865")
+end
+
+fn ciphers()
+begin
+    var random1: *bytes.Buffer := crypt.random(32)
+    var random2: *bytes.Buffer := crypt.random(32)
+    expect("random size", random1.size = 32 && crypt.random(1000).size = 1000)
+    expect("random differs", bytes.equal(random1, random2) = 0)
+    expect("same equal", crypt.same(random1, random1) = 1)
+    expect("same differs", crypt.same(random1, random2) = 0)
+    expect("same length", crypt.same(random1, crypt.random(31)) = 0)
+    var names: [2]string
+    names[0] := "AES-256-GCM"
+    names[1] := "ChaCha20-Poly1305"
+    for n := 0 to 1 {
+        var algorithm: string := names[n]
+        var key: *bytes.Buffer := crypt.random(32)
+        var aad: *bytes.Buffer := bytes.from_string("header v1")
+        var box: *bytes.Buffer := crypt.seal(algorithm, key, bytes.from_string("attack at dawn"), aad)
+        expect(algorithm + " size", box.size = 12 + 14 + 16)
+        expect(algorithm + " roundtrip", bytes.to_string(crypt.open(algorithm, key, box, aad)) = "attack at dawn")
+        var again: *bytes.Buffer := crypt.seal(algorithm, key, bytes.from_string("attack at dawn"), aad)
+        expect(algorithm + " fresh nonce", bytes.equal(box, again) = 0)
+        expect(algorithm + " wrong aad", crypt.open(algorithm, key, box, bytes.from_string("header v2")) = null)
+        expect(algorithm + " wrong key", crypt.open(algorithm, crypt.random(32), box, aad) = null)
+        bytes.set(box, 14, bytes.get(box, 14) ^ 1)
+        expect(algorithm + " tampered", crypt.open(algorithm, key, box, aad) = null)
+        expect(algorithm + " truncated", crypt.open(algorithm, key, crypt.random(10), aad) = null)
+        expect(algorithm + " short key", crypt.seal(algorithm, crypt.random(16), bytes.from_string("x"), aad) = null)
+        var empty: *bytes.Buffer := crypt.seal(algorithm, key, bytes.new(), bytes.new())
+        expect(algorithm + " empty", empty.size = 28 && crypt.open(algorithm, key, empty, bytes.new()).size = 0)
+        var large: *bytes.Buffer := repeat(7, 100000)
+        expect(algorithm + " large", bytes.equal(crypt.open(algorithm, key, crypt.seal(algorithm, key, large, aad), aad), large) = 1)
+    }
+end
+
+fn kem(algorithm: string, publicSize: int, cipherSize: int, secretSize: int)
+begin
+    expect(algorithm + " supported", pqc.supported(algorithm) = 1)
+    var receiver: *pqc.Key := pqc.generate(algorithm)
+    expect(algorithm + " generate", receiver != null)
+    if receiver = null { return }
+    var published: *bytes.Buffer := pqc.public_key(receiver)
+    expect(algorithm + " public size", published.size = publicSize)
+    var sent: *pqc.Encapsulation := pqc.encapsulate(pqc.load_public(algorithm, published))
+    expect(algorithm + " ciphertext size", sent != null && sent.ciphertext.size = cipherSize)
+    if sent = null { return }
+    var secret: *bytes.Buffer := pqc.decapsulate(receiver, sent.ciphertext)
+    expect(algorithm + " shared secret", secret != null && secret.size = secretSize && bytes.equal(secret, sent.secret) = 1)
+    var other: *pqc.Encapsulation := pqc.encapsulate(pqc.load_public(algorithm, published))
+    expect(algorithm + " fresh secret", bytes.equal(other.secret, sent.secret) = 0)
+    var stored: *pqc.Key := pqc.load_private(algorithm, pqc.private_key(receiver))
+    expect(algorithm + " private roundtrip", stored != null && bytes.equal(pqc.decapsulate(stored, sent.ciphertext), sent.secret) = 1)
+    pqc.release(receiver)
+end
+
+fn signature(algorithm: string, size: int)
+begin
+    expect(algorithm + " supported", pqc.supported(algorithm) = 1)
+    var signer: *pqc.Key := pqc.generate(algorithm)
+    expect(algorithm + " generate", signer != null)
+    if signer = null { return }
+    var message: *bytes.Buffer := bytes.from_string("pay 10 to alice")
+    var signed: *bytes.Buffer := pqc.sign(signer, message)
+    expect(algorithm + " signature size", signed != null && signed.size = size)
+    var checker: *pqc.Key := pqc.load_public(algorithm, pqc.public_key(signer))
+    expect(algorithm + " valid", pqc.verify(checker, message, signed) = 1)
+    expect(algorithm + " other message", pqc.verify(checker, bytes.from_string("pay 99 to alice"), signed) = 0)
+    bytes.set(signed, 0, bytes.get(signed, 0) ^ 128)
+    expect(algorithm + " tampered", pqc.verify(checker, message, signed) = 0)
+    var stranger: *pqc.Key := pqc.generate(algorithm)
+    expect(algorithm + " other key", pqc.verify(stranger, message, pqc.sign(signer, message)) = 0)
+    pqc.release(signer)
+end
+
+fn postQuantum()
+begin
+    kem("ML-KEM-512", 800, 768, 32)
+    kem("ML-KEM-768", 1184, 1088, 32)
+    kem("ML-KEM-1024", 1568, 1568, 32)
+    kem("X25519MLKEM768", 1216, 1120, 64)
+    kem("X25519", 32, 32, 32)
+    signature("ML-DSA-44", 2420)
+    signature("ML-DSA-65", 3309)
+    signature("ML-DSA-87", 4627)
+    signature("SLH-DSA-SHA2-128s", 7856)
+    signature("Ed25519", 64)
+    expect("pqc unsupported", pqc.supported("NOPE") = 0 && pqc.generate("NOPE") = null)
+    // the pqc shared secret keys symmetric encryption
+    var receiver: *pqc.Key := pqc.generate("ML-KEM-768")
+    var sent: *pqc.Encapsulation := pqc.encapsulate(pqc.load_public("ML-KEM-768", pqc.public_key(receiver)))
+    var box: *bytes.Buffer := crypt.seal("AES-256-GCM", sent.secret, bytes.from_string("hybrid"), bytes.new())
+    expect("kem + aead", bytes.to_string(crypt.open("AES-256-GCM", pqc.decapsulate(receiver, sent.ciphertext), box, bytes.new())) = "hybrid")
+end
+
+// Serves until 'count' requests were answered, in a forked process: OpenSSL runs on the C library's allocator, which
+// Xe threads do not set up, so two Xe threads must not use tls at the same time. The exit status is 0 when every
+// request was answered and (if 'hybrid') one of them used the post-quantum group.
+fn serve(server: *Server, count: int, hybrid: int): int
+begin
+    var pid: int := syscall.invoke3(57, 0, 0, 0)
+    if pid != 0 { return pid }
+    while server.served < count {
+        var req: *httpserver.Request := https.next(server.fd, server.ctx)
+        if req.valid = 1 {
+            server.groups := server.groups + tls.group(req.conn) + ";"
+            if req.path = "/big" { httpserver.text(req, strings.repeat("x", 200000)) }
+            else { httpserver.json(req, "{\"method\":\"" + req.method + "\",\"path\":\"" + req.path + "\",\"size\":" + str.number(str.length(req.body)) + "}") }
+            server.served := server.served + 1
+        }
+    }
+    var status: int := 0
+    if hybrid = 1 && strings.contains(server.groups, "X25519MLKEM768") = 0 { status := 1 }
+    syscall.invoke3(231, status, 0, 0)
+    return 0
+end
+
+// The exit status of a forked server (-1 if it could not be waited for).
+fn finished(pid: int): int
+begin
+    var status: *int := alloc(16)
+    *status := 0
+    if syscall.invoke6(61, pid, status, 0, 0, 0, 0) != pid { return -1 }
+    return (*status >> 8) & 255
+end
+
+fn transport()
+begin
+    var certificate: string := fixture("tls-cert.pem")
+    var ctx: *tls.Context := tls.server(certificate, fixture("tls-key.pem"))
+    expect("tls server context", tls.ok(ctx) = 1)
+    if tls.ok(ctx) = 0 {
+        writeln(tls.problem())
+        return
+    }
+    var server: *Server := alloc(sizeof(Server))
+    server.fd := httpserver.listen(0)
+    server.ctx := ctx
+    server.groups := ""
+    var port: int := httpserver.port(server.fd)
+    expect("listen", server.fd >= 0 && port > 0)
+    var worker: int := serve(server, 7, 1)
+    var base: string := "https://localhost:" + str.number(port)
+
+    // refused before any request is answered: an unknown certificate, then a host name it does not carry
+    var stranger: *tcp.Conn := tls.connect(tls.client(), "localhost", port)
+    expect("untrusted certificate refused", tcp.ok(stranger) = 0 && strings.contains(tls.problem(), "not trusted") = 1)
+    var named: *tls.Context := tls.client()
+    tls.trust(named, certificate)
+    var wrongName: *tcp.Conn := tls.connect(named, "127.0.0.2", port)
+    expect("wrong host name refused", tcp.ok(wrongName) = 0)
+
+    https.trust(certificate)
+    var got: *http.Response := https.get(base + "/items?id=3")
+    expect("https get", got.status = 200 && got.body = "{\"method\":\"GET\",\"path\":\"/items\",\"size\":0}")
+    var posted: *http.Response := https.post(base + "/items", "application/json", "{\"name\":\"xe\"}")
+    expect("https post", posted.status = 200 && strings.contains(posted.body, "\"size\":13") = 1)
+    var put: *http.Response := https.request("PUT", "https://127.0.0.1:" + str.number(port) + "/x", "X-Test: 1\r\n", "data")
+    expect("https put by address", put.status = 200 && strings.contains(put.body, "\"method\":\"PUT\"") = 1)
+    expect("https header", strings.starts_with(http.header(put, "content-type"), "application/json") = 1)
+    var removed: *http.Response := https.delete(base + "/items/3")
+    expect("https delete", removed.status = 200 && strings.contains(removed.body, "DELETE") = 1)
+    var big: *http.Response := https.get(base + "/big")
+    expect("https large body", big.status = 200 && str.length(big.body) = 200000)
+    var upload: *http.Response := https.post(base + "/upload", "text/plain", strings.repeat("y", 150000))
+    expect("https large upload", strings.contains(upload.body, "\"size\":150000") = 1)
+
+    var conn: *tcp.Conn := tls.connect(named, "localhost", port)
+    expect("tls connect", tcp.ok(conn) = 1)
+    if tcp.ok(conn) = 1 {
+        expect("tls 1.3", tls.version(conn) = "TLSv1.3")
+        expect("post-quantum group", tls.group(conn) = "X25519MLKEM768" && tls.post_quantum(conn) = 1)
+        expect("cipher named", str.length(tls.cipher(conn)) > 0)
+        tcp.send(conn, "GET /raw HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        expect("tls raw request", strings.starts_with(tcp.read_line(conn), "HTTP/1.1 200") = 1)
+        tcp.close(conn)
+    }
+    expect("server answered all, one with the hybrid group", finished(worker) = 0)
+
+    // crypto agility: a classical-only client still connects (X25519), and https serves plain http:// too
+    var classic: *tls.Context := tls.client()
+    tls.trust(classic, certificate)
+    expect("set groups", tls.set_groups(classic, "X25519") = 1)
+    expect("set min version", tls.set_min_version(classic, "TLSv1.3") = 1 && tls.set_min_version(classic, "1.3") = 1)
+    worker := serve(server, 1, 0)
+    var classical: *tcp.Conn := tls.connect(classic, "localhost", port)
+    expect("classical group", tcp.ok(classical) = 1 && tls.group(classical) = "x25519" && tls.post_quantum(classical) = 0)
+    tcp.send(classical, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    tcp.read_line(classical)
+    tcp.close(classical)
+    expect("classical server", finished(worker) = 0)
+    httpserver.close(server.fd)
+    var plain: *http.Response := https.get("http://127.0.0.1:1/")
+    expect("http:// refused port reports error", plain.status = 0 && str.length(plain.error) > 0)
+end
+
+fn maps()
+begin
+    var map: *intmap.Map := intmap.new()
+    for i := 0 to 99999 { intmap.put(map, i * 7919, i) }
+    expect("intmap len", intmap.len(map) = 100000)
+    var good: int := 1
+    for i := 0 to 99999 {
+        if intmap.get(map, i * 7919, -1) != i { good := 0 }
+    }
+    expect("intmap get", good = 1)
+    expect("intmap missing", intmap.get(map, 3, -1) = -1 && intmap.has(map, 3) = 0 && intmap.has(map, 7919) = 1)
+    expect("intmap negative and zero keys", intmap.get(map, 0, -1) = 0)
+    intmap.put(map, -5, 55)
+    expect("intmap negative key", intmap.get(map, -5, 0) = 55)
+    expect("intmap add", intmap.add(map, 7919, 10) = 11 && intmap.add(map, 123456789, 4) = 4)
+    var removed: int := 0
+    for i := 0 to 99999 step 2 { removed := removed + intmap.remove(map, i * 7919) }
+    expect("intmap remove", removed = 50000 && intmap.has(map, 0) = 0 && intmap.has(map, 7919) = 1)
+    expect("intmap remove missing", intmap.remove(map, 2) = 0)
+    var total: int := 0
+    var seen: int := 0
+    for slot := 0 to intmap.capacity(map) - 1 {
+        if intmap.occupied(map, slot) = 1 {
+            seen := seen + 1
+            total := total + intmap.value_at(map, slot)
+            if intmap.get(map, intmap.key_at(map, slot), -99) != intmap.value_at(map, slot) { good := 0 }
+        }
+    }
+    expect("intmap slots", seen = intmap.len(map) && good = 1)
+    // reinsert over tombstones, then clear
+    for i := 0 to 99999 step 2 { intmap.put(map, i * 7919, -i) }
+    expect("intmap reinsert", intmap.len(map) = 100002 && intmap.get(map, 2 * 7919, 0) = -2)
+    intmap.clear(map)
+    expect("intmap clear", intmap.len(map) = 0 && intmap.has(map, 7919) = 0)
+    var sized: *intmap.Map := intmap.with_capacity(1000)
+    expect("intmap with capacity", intmap.capacity(sized) >= 1000)
+    intmap.release(sized)
+    intmap.release(map)
+end
+
+fn main(): int
+begin
+    maps()
+    if openssl.available() = 0 {
+        writeln("skipped crypt/pqc/tls: ", openssl.problem())
+        return failures
+    }
+    digests()
+    ciphers()
+    if pqc.supported("ML-KEM-768") = 0 {
+        writeln("skipped pqc/tls: ", openssl.version(), " has no ML-KEM (needs OpenSSL 3.5+)")
+        return failures
+    }
+    postQuantum()
+    transport()
+    writeln(checks - failures, "/", checks, " security checks passed")
+    return failures
+end

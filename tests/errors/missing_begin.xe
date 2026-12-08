@@ -1,0 +1,4 @@
+// expect: error:
+fn main(): int
+    return 0
+end

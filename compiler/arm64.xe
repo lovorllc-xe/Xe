@@ -1,0 +1,1883 @@
+// arm64: translates the generated x86-64 assembly (GNU as, Intel syntax) into AArch64 assembly, so every Xe program
+// (and the compiler itself) builds for 64-bit ARM from the one code generator.
+//
+// Registers: rdi rsi rdx rcx r8 r9 -> x0..x5 (the C argument order is kept), rax x6, r10 x7, r11 x8, rbx x19,
+// r12..r15 x20..x23, rbp x29, xmm0..xmm15 v0..v15. rsp is kept in x28: the x86 stack layout is reproduced exactly (calls
+// push their return address there), while the real sp (16-byte aligned) belongs to the platform layer and signals.
+// x9..x15 and v16, v17 are scratch inside one translated instruction; x27 holds the direction flag (std/cld).
+// x86 flags map to NZCV; after a floating-point compare (ucomisd) the conditions are translated for its unordered case.
+// `syscall` calls xe.arm.syscall in the platform layer (platform/<name>-arm64/shim.s), which also provides the entry.
+module arm64
+begin
+    type Operand: record
+    begin
+        kind: int
+        size: int
+        reg: int
+        fp: int
+        base: int
+        index: int
+        scale: int
+        disp: int
+        value: int
+        symbol: string
+        text: string
+    end
+
+    type State: record
+    begin
+        out: string
+        fpFlags: int
+        function: int
+        macho: int
+        failed: int
+        problem: string
+        source: string
+        next: int
+        flags: int
+    end
+
+    fn kindNone(): int
+    begin
+        return 0
+    end
+
+    fn kindRegister(): int
+    begin
+        return 1
+    end
+
+    fn kindImmediate(): int
+    begin
+        return 2
+    end
+
+    fn kindMemory(): int
+    begin
+        return 3
+    end
+
+    fn kindSymbol(): int
+    begin
+        return 4
+    end
+
+    fn emit(st: *State, line: string)
+    begin
+        st.out := str.append(st.out, " " + line + token.character(10))
+    end
+
+    fn label(st: *State, name: string)
+    begin
+        st.out := str.append(st.out, name + ":" + token.character(10))
+    end
+
+    fn unsupported(st: *State, line: string)
+    begin
+        if st.failed = 0 {
+            st.failed := 1
+            st.problem := line
+        }
+        st.out := str.append(st.out, " udf #1" + token.character(10))
+    end
+
+    // ---- registers ----
+
+    // The ARM register of an x86 general register name, and its size: result[0] number (-1 unknown), result[1] bytes.
+    fn gpr(name: string): [2]int
+    begin
+        var result: [2]int
+        result[0] := -1
+        var names: string := " rdi rsi rdx rcx r8 r9 rax r10 r11 rbx r12 r13 r14 r15 rbp rsp "
+        var numbers: [16]int
+        numbers[0] := 0
+        numbers[1] := 1
+        numbers[2] := 2
+        numbers[3] := 3
+        numbers[4] := 4
+        numbers[5] := 5
+        numbers[6] := 6
+        numbers[7] := 7
+        numbers[8] := 8
+        numbers[9] := 19
+        numbers[10] := 20
+        numbers[11] := 21
+        numbers[12] := 22
+        numbers[13] := 23
+        numbers[14] := 29
+        numbers[15] := 28
+        var base: string := name
+        var size: int := 8
+        if name = "eax" || name = "ax" || name = "al" { base := "rax" }
+        if name = "ebx" || name = "bx" || name = "bl" { base := "rbx" }
+        if name = "ecx" || name = "cx" || name = "cl" { base := "rcx" }
+        if name = "edx" || name = "dx" || name = "dl" { base := "rdx" }
+        if name = "esi" || name = "si" || name = "sil" { base := "rsi" }
+        if name = "edi" || name = "di" || name = "dil" { base := "rdi" }
+        if name = "ebp" || name = "bp" || name = "bpl" { base := "rbp" }
+        if name = "esp" || name = "sp" || name = "spl" { base := "rsp" }
+        if str.length(name) >= 2 && str.char(name, 0) = 'e' && base = name { return result }
+        if str.char(name, 0) = 'e' { size := 4 }
+        if name = "ax" || name = "bx" || name = "cx" || name = "dx" || name = "si" || name = "di" || name = "bp" || name = "sp" { size := 2 }
+        if name = "al" || name = "bl" || name = "cl" || name = "dl" || name = "sil" || name = "dil" || name = "bpl" || name = "spl" { size := 1 }
+        // r8..r15 with d / w / b suffixes
+        if str.length(name) >= 2 && str.char(name, 0) = 'r' && str.char(name, 1) >= '0' && str.char(name, 1) <= '9' {
+            var digits: int := 1
+            if str.length(name) >= 3 && str.char(name, 2) >= '0' && str.char(name, 2) <= '9' { digits := 2 }
+            base := str.slice(name, 0, 1 + digits)
+            var suffix: string := str.slice(name, 1 + digits, str.length(name))
+            if suffix = "d" { size := 4 }
+            if suffix = "w" { size := 2 }
+            if suffix = "b" { size := 1 }
+            if str.length(suffix) > 1 || (str.length(suffix) = 1 && suffix != "d" && suffix != "w" && suffix != "b") { return result }
+        }
+        var found: int := str.find(names, " " + base + " ")
+        if found < 0 { return result }
+        var index: int := 0
+        var position: int := 0
+        while position < found {
+            if str.char(names, position) = ' ' { index := index + 1 }
+            position := position + 1
+        }
+        result[0] := numbers[index]
+        result[1] := size
+        return result
+    end
+
+    fn xmm(name: string): int
+    begin
+        if str.length(name) < 4 || str.length(name) > 5 || str.slice(name, 0, 3) != "xmm" { return -1 }
+        var value: int := 0
+        var position: int := 3
+        while position < str.length(name) {
+            var c: int := str.char(name, position)
+            if c < '0' || c > '9' { return -1 }
+            value := value * 10 + c - '0'
+            position := position + 1
+        }
+        if value > 15 { return -1 }
+        return value
+    end
+
+    fn x(n: int): string
+    begin
+        if n = 31 { return "xzr" }
+        return "x" + token.number(n)
+    end
+
+    fn w(n: int): string
+    begin
+        if n = 31 { return "wzr" }
+        return "w" + token.number(n)
+    end
+
+    // the register name for an operation of `size` bytes (8: x, otherwise w)
+    fn r(n: int, size: int): string
+    begin
+        if size = 8 { return x(n) }
+        return w(n)
+    end
+
+    fn d(n: int): string
+    begin
+        return "d" + token.number(n)
+    end
+
+    // ---- operands ----
+
+    fn trimmed(text: string): string
+    begin
+        var start: int := 0
+        var finish: int := str.length(text)
+        while start < finish && (str.char(text, start) = ' ' || str.char(text, start) = 9) { start := start + 1 }
+        while finish > start && (str.char(text, finish - 1) = ' ' || str.char(text, finish - 1) = 9) { finish := finish - 1 }
+        return str.slice(text, start, finish)
+    end
+
+    fn isDigit(c: int): int
+    begin
+        return c >= '0' && c <= '9'
+    end
+
+    // a decimal or 0x hexadecimal number (with an optional sign); result[0] 1 when it is one
+    fn number(text: string): [2]int
+    begin
+        var result: [2]int
+        var position: int := 0
+        var negative: int := 0
+        if str.length(text) = 0 { return result }
+        if str.char(text, 0) = '-' {
+            negative := 1
+            position := 1
+        }
+        if str.char(text, 0) = '+' { position := 1 }
+        if position >= str.length(text) || isDigit(str.char(text, position)) = 0 { return result }
+        var value: int := 0
+        if position + 1 < str.length(text) && str.char(text, position) = '0' && (str.char(text, position + 1) = 'x' || str.char(text, position + 1) = 'X') {
+            position := position + 2
+            while position < str.length(text) {
+                var c: int := str.char(text, position)
+                var digit: int := -1
+                if c >= '0' && c <= '9' { digit := c - '0' }
+                if c >= 'a' && c <= 'f' { digit := c - 'a' + 10 }
+                if c >= 'A' && c <= 'F' { digit := c - 'A' + 10 }
+                if digit < 0 { return result }
+                value := value * 16 + digit
+                position := position + 1
+            }
+        }
+        else {
+            while position < str.length(text) {
+                var c: int := str.char(text, position)
+                if isDigit(c) = 0 { return result }
+                value := value * 10 + c - '0'
+                position := position + 1
+            }
+        }
+        if negative = 1 { value := 0 - value }
+        result[0] := 1
+        result[1] := value
+        return result
+    end
+
+    fn blank(): Operand
+    begin
+        var op: Operand
+        op.kind := 0
+        op.size := 0
+        op.reg := -1
+        op.fp := 0
+        op.base := -1
+        op.index := -1
+        op.scale := 1
+        op.disp := 0
+        op.value := 0
+        op.symbol := ""
+        op.text := ""
+        return op
+    end
+
+    // [base + index*scale + disp], [rip + symbol + disp]; result.kind 0 when it cannot be read
+    fn memory(inner: string, size: int): Operand
+    begin
+        var op: Operand := blank()
+        op.kind := kindMemory()
+        op.size := size
+        var position: int := 0
+        var sign: int := 1
+        var start: int := 0
+        var text: string := inner + "+"
+        while position < str.length(text) {
+            var c: int := str.char(text, position)
+            if (c = '+' || c = '-') && position > start {
+                var term: string := trimmed(str.slice(text, start, position))
+                var star: int := str.find(term, "*")
+                if star >= 0 {
+                    var reg: [2]int := gpr(trimmed(str.slice(term, 0, star)))
+                    var factor: [2]int := number(trimmed(str.slice(term, star + 1, str.length(term))))
+                    if reg[0] < 0 || factor[0] = 0 || sign < 0 {
+                        op.kind := 0
+                        return op
+                    }
+                    op.index := reg[0]
+                    op.scale := factor[1]
+                }
+                else {
+                    var reg: [2]int := gpr(term)
+                    var value: [2]int := number(term)
+                    if term = "rip" { op.base := -2 }
+                    else {
+                        if reg[0] >= 0 {
+                            if sign < 0 {
+                                op.kind := 0
+                                return op
+                            }
+                            if op.base = -1 { op.base := reg[0] }
+                            else {
+                                if op.index = -1 {
+                                    op.index := reg[0]
+                                    op.scale := 1
+                                }
+                                else {
+                                    op.kind := 0
+                                    return op
+                                }
+                            }
+                        }
+                        else {
+                            if value[0] = 1 { op.disp := op.disp + sign * value[1] }
+                            else {
+                                if sign < 0 || str.length(op.symbol) > 0 {
+                                    op.kind := 0
+                                    return op
+                                }
+                                op.symbol := term
+                            }
+                        }
+                    }
+                }
+                if c = '-' { sign := -1 } else { sign := 1 }
+                start := position + 1
+            }
+            else {
+                if (c = '+' || c = '-') && position = start {
+                    if c = '-' { sign := 0 - sign }
+                    start := position + 1
+                }
+            }
+            position := position + 1
+        }
+        if str.length(op.symbol) > 0 && op.base != -2 {
+            if op.base = -1 && op.index = -1 { op.base := -2 }
+            else {
+                op.kind := 0
+                return op
+            }
+        }
+        return op
+    end
+
+    fn operand(text: string): Operand
+    begin
+        var op: Operand := blank()
+        var value: string := trimmed(text)
+        op.text := value
+        if str.length(value) = 0 { return op }
+        var size: int := 0
+        var bracket: int := str.find(value, "[")
+        if bracket >= 0 {
+            var head: string := trimmed(str.slice(value, 0, bracket))
+            if head = "byte ptr" { size := 1 }
+            if head = "word ptr" { size := 2 }
+            if head = "dword ptr" { size := 4 }
+            if head = "qword ptr" { size := 8 }
+            if head = "xmmword ptr" { size := 16 }
+            if head = "ymmword ptr" { size := 32 }
+            var close: int := str.find(value, "]")
+            if close < bracket { return op }
+            var m: Operand := memory(str.slice(value, bracket + 1, close), size)
+            m.text := value
+            return m
+        }
+        var reg: [2]int := gpr(value)
+        if reg[0] >= 0 {
+            op.kind := kindRegister()
+            op.reg := reg[0]
+            op.size := reg[1]
+            return op
+        }
+        var vector: int := xmm(value)
+        if vector >= 0 {
+            op.kind := kindRegister()
+            op.reg := vector
+            op.fp := 1
+            op.size := 16
+            return op
+        }
+        if str.length(value) >= 4 && str.slice(value, 0, 3) = "ymm" {
+            op.kind := kindRegister()
+            op.fp := 2
+            op.size := 32
+            return op
+        }
+        var constant: [2]int := number(value)
+        if constant[0] = 1 {
+            op.kind := kindImmediate()
+            op.value := constant[1]
+            return op
+        }
+        op.kind := kindSymbol()
+        op.symbol := value
+        return op
+    end
+
+    // ---- building blocks ----
+
+    // value into register n (64 bits, or 32 when size = 4)
+    fn constant(st: *State, n: int, value: int, size: int)
+    begin
+        var v: int := value
+        if size = 4 { v := value & 4294967295 }
+        if v >= 0 && v < 65536 {
+            emit(st, "mov " + r(n, size) + ", #" + token.number(v))
+            return
+        }
+        if size = 8 && v < 0 && v >= -65536 {
+            emit(st, "mov " + x(n) + ", #" + token.number(v))
+            return
+        }
+        var shift: int := 0
+        var first: int := 1
+        while shift < 64 && (size = 8 || shift < 32) {
+            var part: int := (v >> shift) & 65535
+            if part != 0 || (shift = 0 && v = 0) {
+                if first = 1 {
+                    emit(st, "movz " + r(n, size) + ", #" + token.number(part) + ", lsl #" + token.number(shift))
+                    first := 0
+                }
+                else { emit(st, "movk " + r(n, size) + ", #" + token.number(part) + ", lsl #" + token.number(shift)) }
+            }
+            shift := shift + 16
+        }
+        if first = 1 { emit(st, "mov " + r(n, size) + ", #0") }
+    end
+
+    // register n := register m + value (64 bits)
+    fn addConstant(st: *State, n: int, m: int, value: int)
+    begin
+        if value = 0 {
+            if n != m { emit(st, "mov " + x(n) + ", " + x(m)) }
+            return
+        }
+        if value > 0 && value < 4096 {
+            emit(st, "add " + x(n) + ", " + x(m) + ", #" + token.number(value))
+            return
+        }
+        if value < 0 && value > -4096 {
+            emit(st, "sub " + x(n) + ", " + x(m) + ", #" + token.number(0 - value))
+            return
+        }
+        var scratch: int := 15
+        if n = 15 || m = 15 { scratch := 14 }
+        constant(st, scratch, value, 8)
+        emit(st, "add " + x(n) + ", " + x(m) + ", " + x(scratch))
+    end
+
+    fn symbolAddress(st: *State, n: int, symbol: string)
+    begin
+        if st.macho = 1 {
+            emit(st, "adrp " + x(n) + ", " + symbol + "@PAGE")
+            emit(st, "add " + x(n) + ", " + x(n) + ", " + symbol + "@PAGEOFF")
+            return
+        }
+        emit(st, "adrp " + x(n) + ", " + symbol)
+        emit(st, "add " + x(n) + ", " + x(n) + ", :lo12:" + symbol)
+    end
+
+    fn shiftOf(scale: int): int
+    begin
+        if scale = 2 { return 1 }
+        if scale = 4 { return 2 }
+        if scale = 8 { return 3 }
+        return 0
+    end
+
+    // The address of a memory operand into register n.
+    fn address(st: *State, op: Operand, n: int)
+    begin
+        if op.base = -2 {
+            symbolAddress(st, n, op.symbol)
+            if op.disp != 0 { addConstant(st, n, n, op.disp) }
+            return
+        }
+        if op.index >= 0 {
+            if op.base >= 0 { emit(st, "add " + x(n) + ", " + x(op.base) + ", " + x(op.index) + ", lsl #" + token.number(shiftOf(op.scale))) }
+            else { emit(st, "lsl " + x(n) + ", " + x(op.index) + ", #" + token.number(shiftOf(op.scale))) }
+            if op.disp != 0 { addConstant(st, n, n, op.disp) }
+            return
+        }
+        if op.base >= 0 {
+            addConstant(st, n, op.base, op.disp)
+            return
+        }
+        constant(st, n, op.disp, 8)
+    end
+
+    // "[xN]" or "[xN, #d]" (d in -256..255, for the unscaled ldur/stur forms) for a memory operand; may use register n
+    fn place(st: *State, op: Operand, n: int): string
+    begin
+        if op.base >= 0 && op.index < 0 && op.disp >= -256 && op.disp <= 255 {
+            if op.disp = 0 { return "[" + x(op.base) + "]" }
+            return "[" + x(op.base) + ", #" + token.number(op.disp) + "]"
+        }
+        address(st, op, n)
+        return "[" + x(n) + "]"
+    end
+
+    // loads size bytes from memory into register n (zero-extended; signed: sign-extended to 64 bits)
+    fn load(st: *State, op: Operand, n: int, size: int, signed: int)
+    begin
+        var where: string := place(st, op, n)
+        if size = 8 { emit(st, "ldur " + x(n) + ", " + where) }
+        if size = 4 {
+            if signed = 1 { emit(st, "ldursw " + x(n) + ", " + where) } else { emit(st, "ldur " + w(n) + ", " + where) }
+        }
+        if size = 2 {
+            if signed = 1 { emit(st, "ldursh " + x(n) + ", " + where) } else { emit(st, "ldurh " + w(n) + ", " + where) }
+        }
+        if size = 1 {
+            if signed = 1 { emit(st, "ldursb " + x(n) + ", " + where) } else { emit(st, "ldurb " + w(n) + ", " + where) }
+        }
+    end
+
+    // stores the low size bytes of register n; the address uses register a
+    fn store(st: *State, op: Operand, n: int, size: int, a: int)
+    begin
+        var where: string := place(st, op, a)
+        if size = 8 { emit(st, "stur " + x(n) + ", " + where) }
+        if size = 4 { emit(st, "stur " + w(n) + ", " + where) }
+        if size = 2 { emit(st, "sturh " + w(n) + ", " + where) }
+        if size = 1 { emit(st, "sturb " + w(n) + ", " + where) }
+    end
+
+    // the value of a source operand in a register (its own, or n), zero-extended for size 1 and 2
+    fn source(st: *State, op: Operand, n: int, size: int): int
+    begin
+        if op.kind = kindRegister() {
+            if size = 1 {
+                emit(st, "uxtb " + w(n) + ", " + w(op.reg))
+                return n
+            }
+            if size = 2 {
+                emit(st, "uxth " + w(n) + ", " + w(op.reg))
+                return n
+            }
+            return op.reg
+        }
+        if op.kind = kindImmediate() {
+            if op.value = 0 { return 31 }
+            constant(st, n, op.value, 8)
+            return n
+        }
+        if op.kind = kindMemory() {
+            load(st, op, n, size, 0)
+            return n
+        }
+        return 31
+    end
+
+    // writes register n (holding a size-byte result) to a destination operand; a is a free scratch register
+    fn result(st: *State, destination: Operand, n: int, size: int, a: int)
+    begin
+        if destination.kind = kindRegister() {
+            if size = 8 || size = 4 {
+                if n != destination.reg { emit(st, "mov " + r(destination.reg, size) + ", " + r(n, size)) }
+            }
+            if size = 2 { emit(st, "bfi " + x(destination.reg) + ", " + x(n) + ", #0, #16") }
+            if size = 1 { emit(st, "bfi " + x(destination.reg) + ", " + x(n) + ", #0, #8") }
+            return
+        }
+        store(st, destination, n, size, a)
+    end
+
+    fn sizeOf(a: Operand, b: Operand): int
+    begin
+        if a.size > 0 && a.fp = 0 { return a.size }
+        if b.size > 0 && b.fp = 0 { return b.size }
+        return 8
+    end
+
+    // flags for a size-byte result in register n, as x86 sets ZF and SF
+    // x86 flags of a logical result in register n: ZF and SF from it, CF and OF clear. (Here x86 CF set is ARM C clear,
+    // as after a compare, so "clear" is C = 1: cmp result, #0.) Nothing when no later instruction reads the flags.
+    fn flagsOf(st: *State, n: int, size: int)
+    begin
+        st.fpFlags := 0
+        if st.flags = 0 { return }
+        if size = 8 { emit(st, "cmp " + x(n) + ", #0") }
+        if size = 4 { emit(st, "cmp " + w(n) + ", #0") }
+        if size = 2 {
+            emit(st, "lsl w15, " + w(n) + ", #16")
+            emit(st, "cmp w15, #0")
+        }
+        if size = 1 {
+            emit(st, "lsl w15, " + w(n) + ", #24")
+            emit(st, "cmp w15, #0")
+        }
+    end
+
+    // After adds: x86 CF is the carry (ARM C set), the opposite of the compare convention used for the conditions;
+    // flip C when a following instruction reads the carry.
+    fn carryFromAdd(st: *State)
+    begin
+        if st.flags != 2 { return }
+        emit(st, "mrs x15, nzcv")
+        emit(st, "eor x15, x15, #536870912")
+        emit(st, "msr nzcv, x15")
+    end
+
+    // How the flags of the current instruction are used by the following ones: 0 not at all (overwritten or the code
+    // jumps away first), 1 only ZF / SF / OF, 2 CF or not known.
+    fn flagUse(st: *State): int
+    begin
+        var position: int := st.next
+        var size: int := str.length(st.source)
+        var lines: int := 0
+        while position < size && lines < 16 {
+            var finish: int := position
+            while finish < size && str.char(st.source, finish) != 10 { finish := finish + 1 }
+            var text: string := trimmed(str.slice(st.source, position, finish))
+            position := finish + 1
+            if str.length(text) > 0 && str.char(text, 0) != '.' && str.char(text, 0) != '#' {
+                if isLabelLine(text) = 1 { return 2 }
+                lines := lines + 1
+                var space: int := str.find(text, " ")
+                var name: string := text
+                if space >= 0 { name := str.slice(text, 0, space) }
+                if name = "rep" || name = "lock" || name = "repe" || name = "repz" {
+                    var rest: string := trimmed(str.slice(text, space + 1, str.length(text)))
+                    var inner: int := str.find(rest, " ")
+                    name := rest
+                    if inner >= 0 { name := str.slice(rest, 0, inner) }
+                    if name = "movsb" || name = "movsq" || name = "stosb" || name = "stosq" || name = "movsd" || name = "stosd" { name := "mov" }
+                }
+                var suffix: string := ""
+                var reads: int := 0
+                if str.length(name) >= 2 && str.char(name, 0) = 'j' && name != "jmp" {
+                    reads := 1
+                    suffix := str.slice(name, 1, str.length(name))
+                }
+                if str.length(name) >= 4 && str.slice(name, 0, 3) = "set" {
+                    reads := 1
+                    suffix := str.slice(name, 3, str.length(name))
+                }
+                if str.length(name) >= 5 && str.slice(name, 0, 4) = "cmov" {
+                    reads := 1
+                    suffix := str.slice(name, 4, str.length(name))
+                }
+                if name = "adc" || name = "sbb" { return 2 }
+                if reads = 1 {
+                    if suffix = "b" || suffix = "c" || suffix = "nae" || suffix = "ae" || suffix = "nc" || suffix = "nb" || suffix = "a" || suffix = "nbe" || suffix = "be" || suffix = "na" { return 2 }
+                    return 1
+                }
+                if name = "jmp" || name = "call" || name = "ret" || name = "ud2" || name = "syscall" { return 0 }
+                if name = "cmp" || name = "test" || name = "add" || name = "sub" || name = "and" || name = "or" || name = "xor" || name = "inc" || name = "dec" || name = "neg" || name = "shl" || name = "sal" || name = "shr" || name = "sar" || name = "bt" || name = "bts" || name = "btr" || name = "btc" || name = "ucomisd" || name = "comisd" || name = "ucomiss" || name = "comiss" || name = "imul" || name = "mul" || name = "div" || name = "idiv" || name = "cmpxchg" || name = "xadd" || name = "bsf" || name = "cmpsb" { return 0 }
+            }
+        }
+        return 2
+    end
+
+    // ---- conditions ----
+
+    // the ARM condition for an x86 condition suffix after an integer flag setter ("" when there is none)
+    fn condition(suffix: string): string
+    begin
+        if suffix = "e" || suffix = "z" { return "eq" }
+        if suffix = "ne" || suffix = "nz" { return "ne" }
+        if suffix = "l" || suffix = "nge" { return "lt" }
+        if suffix = "le" || suffix = "ng" { return "le" }
+        if suffix = "g" || suffix = "nle" { return "gt" }
+        if suffix = "ge" || suffix = "nl" { return "ge" }
+        if suffix = "b" || suffix = "c" || suffix = "nae" { return "lo" }
+        if suffix = "ae" || suffix = "nc" || suffix = "nb" { return "hs" }
+        if suffix = "a" || suffix = "nbe" { return "hi" }
+        if suffix = "be" || suffix = "na" { return "ls" }
+        if suffix = "s" { return "mi" }
+        if suffix = "ns" { return "pl" }
+        if suffix = "o" { return "vs" }
+        if suffix = "no" { return "vc" }
+        return ""
+    end
+
+    // the same after a floating-point compare; "eq*" means equal or unordered, "ne*" not equal and ordered
+    fn fpCondition(suffix: string): string
+    begin
+        if suffix = "e" || suffix = "z" { return "eq*" }
+        if suffix = "ne" || suffix = "nz" { return "ne*" }
+        if suffix = "b" || suffix = "c" || suffix = "nae" { return "lt" }
+        if suffix = "ae" || suffix = "nc" || suffix = "nb" { return "ge" }
+        if suffix = "a" || suffix = "nbe" { return "gt" }
+        if suffix = "be" || suffix = "na" { return "le" }
+        if suffix = "p" || suffix = "pe" { return "vs" }
+        if suffix = "np" || suffix = "po" { return "vc" }
+        return ""
+    end
+
+    fn conditionFor(st: *State, suffix: string): string
+    begin
+        if st.fpFlags = 1 { return fpCondition(suffix) }
+        return condition(suffix)
+    end
+
+    // register n := 1 when the condition holds, else 0
+    fn setFlag(st: *State, n: int, code: string)
+    begin
+        if code = "eq*" {
+            emit(st, "cset " + w(n) + ", eq")
+            emit(st, "cset w14, vs")
+            emit(st, "orr " + w(n) + ", " + w(n) + ", w14")
+            return
+        }
+        if code = "ne*" {
+            emit(st, "cset " + w(n) + ", ne")
+            emit(st, "cset w14, vc")
+            emit(st, "and " + w(n) + ", " + w(n) + ", w14")
+            return
+        }
+        emit(st, "cset " + w(n) + ", " + code)
+    end
+
+    // ---- branches ----
+
+    fn isLocal(name: string): int
+    begin
+        if str.length(name) > 0 && isDigit(str.char(name, 0)) = 1 { return 1 }
+        return str.length(name) > 2 && str.char(name, 0) = '.' && str.char(name, 1) = 'L'
+    end
+
+    // Numeric labels of hand-written assembly ("1:", "jnz 1b") become 9N, so they never meet the 1/2/3 labels the
+    // translation itself uses.
+    fn numeric(name: string): string
+    begin
+        if str.length(name) = 0 || isDigit(str.char(name, 0)) = 0 { return name }
+        return "9" + name
+    end
+
+    // 1 when a branch to this label stays inside the current function (b.cond reaches 1 MiB)
+    fn near(st: *State, name: string): int
+    begin
+        var key: string := "#arm64:" + name
+        if memo.has(key) = 0 { return 0 }
+        return memo.number(memo.get(key)) = st.function
+    end
+
+    fn inverse(code: string): string
+    begin
+        if code = "eq" { return "ne" }
+        if code = "ne" { return "eq" }
+        if code = "lt" { return "ge" }
+        if code = "ge" { return "lt" }
+        if code = "gt" { return "le" }
+        if code = "le" { return "gt" }
+        if code = "lo" { return "hs" }
+        if code = "hs" { return "lo" }
+        if code = "hi" { return "ls" }
+        if code = "ls" { return "hi" }
+        if code = "mi" { return "pl" }
+        if code = "pl" { return "mi" }
+        if code = "vs" { return "vc" }
+        return "vs"
+    end
+
+    fn jump(st: *State, code: string, target: string)
+    begin
+        if code = "eq*" {
+            jump(st, "eq", target)
+            jump(st, "vs", target)
+            return
+        }
+        if code = "ne*" {
+            emit(st, "b.vs 1f")
+            jump(st, "ne", target)
+            label(st, "1")
+            return
+        }
+        if near(st, target) = 1 {
+            emit(st, "b." + code + " " + target)
+            return
+        }
+        emit(st, "b." + inverse(code) + " 1f")
+        emit(st, "b " + target)
+        label(st, "1")
+    end
+
+    // pushes the address after the call onto the x86 stack, then calls
+    fn call(st: *State, op: Operand, line: string)
+    begin
+        emit(st, "adr x9, 1f")
+        emit(st, "str x9, [x28, #-8]!")
+        if op.kind = kindSymbol() {
+            emit(st, "bl " + op.symbol)
+            label(st, "1")
+            return
+        }
+        if op.kind = kindRegister() && op.fp = 0 {
+            emit(st, "blr " + x(op.reg))
+            label(st, "1")
+            return
+        }
+        if op.kind = kindMemory() {
+            load(st, op, 10, 8, 0)
+            emit(st, "blr x10")
+            label(st, "1")
+            return
+        }
+        unsupported(st, line)
+    end
+
+    // ---- floating point ----
+
+    // the value of a floating-point source operand in a d register (its own, or v16)
+    fn fpSource(st: *State, op: Operand, size: int): int
+    begin
+        if op.kind = kindRegister() && op.fp = 1 { return op.reg }
+        if op.kind = kindMemory() {
+            var where: string := place(st, op, 9)
+            if size = 4 { emit(st, "ldur s16, " + where) } else { emit(st, "ldur d16, " + where) }
+            return 16
+        }
+        return -1
+    end
+
+    fn fpName(n: int, size: int): string
+    begin
+        if size = 4 { return "s" + token.number(n) }
+        return "d" + token.number(n)
+    end
+
+    // addsd subsd mulsd divsd (and the ss forms), sqrtsd, maxsd, minsd, ucomisd
+    fn fpArithmetic(st: *State, name: string, a: Operand, b: Operand, line: string)
+    begin
+        var size: int := 8
+        var base: string := str.slice(name, 0, str.length(name) - 2)
+        if str.slice(name, str.length(name) - 2, str.length(name)) = "ss" { size := 4 }
+        if a.kind != kindRegister() || a.fp != 1 {
+            unsupported(st, line)
+            return
+        }
+        var s: int := fpSource(st, b, size)
+        if s < 0 {
+            unsupported(st, line)
+            return
+        }
+        var dn: string := fpName(a.reg, size)
+        var sn: string := fpName(s, size)
+        if base = "add" { emit(st, "fadd " + dn + ", " + dn + ", " + sn) }
+        if base = "sub" { emit(st, "fsub " + dn + ", " + dn + ", " + sn) }
+        if base = "mul" { emit(st, "fmul " + dn + ", " + dn + ", " + sn) }
+        if base = "div" { emit(st, "fdiv " + dn + ", " + dn + ", " + sn) }
+        if base = "sqrt" { emit(st, "fsqrt " + dn + ", " + sn) }
+        if base = "max" {
+            emit(st, "fcmp " + dn + ", " + sn)
+            emit(st, "fcsel " + dn + ", " + dn + ", " + sn + ", gt")
+        }
+        if base = "min" {
+            emit(st, "fcmp " + dn + ", " + sn)
+            emit(st, "fcsel " + dn + ", " + dn + ", " + sn + ", mi")
+        }
+        if base = "ucomi" || base = "comi" {
+            emit(st, "fcmp " + dn + ", " + sn)
+            st.fpFlags := 1
+        }
+    end
+
+    fn moveFloat(st: *State, name: string, a: Operand, b: Operand, line: string)
+    begin
+        var size: int := 8
+        if name = "movss" || name = "movd" { size := 4 }
+        if name = "movapd" || name = "movaps" || name = "movupd" || name = "movups" || name = "movdqa" || name = "movdqu" { size := 16 }
+        // register to register
+        if a.kind = kindRegister() && a.fp = 1 && b.kind = kindRegister() && b.fp = 1 {
+            if size = 16 { emit(st, "mov v" + token.number(a.reg) + ".16b, v" + token.number(b.reg) + ".16b") }
+            else { emit(st, "fmov " + fpName(a.reg, size) + ", " + fpName(b.reg, size)) }
+            return
+        }
+        // general register <-> xmm (movq / movd)
+        if a.kind = kindRegister() && a.fp = 1 && b.kind = kindRegister() && b.fp = 0 {
+            if b.size = 4 { emit(st, "fmov s" + token.number(a.reg) + ", " + w(b.reg)) } else { emit(st, "fmov d" + token.number(a.reg) + ", " + x(b.reg)) }
+            return
+        }
+        if a.kind = kindRegister() && a.fp = 0 && b.kind = kindRegister() && b.fp = 1 {
+            if a.size = 4 { emit(st, "fmov " + w(a.reg) + ", s" + token.number(b.reg)) } else { emit(st, "fmov " + x(a.reg) + ", d" + token.number(b.reg)) }
+            return
+        }
+        // load
+        if a.kind = kindRegister() && a.fp = 1 && b.kind = kindMemory() {
+            var where: string := place(st, b, 9)
+            if size = 16 { emit(st, "ldur q" + token.number(a.reg) + ", " + where) }
+            else { emit(st, "ldur " + fpName(a.reg, size) + ", " + where) }
+            return
+        }
+        // store
+        if a.kind = kindMemory() && b.kind = kindRegister() && b.fp = 1 {
+            var where: string := place(st, a, 9)
+            if size = 16 { emit(st, "stur q" + token.number(b.reg) + ", " + where) }
+            else { emit(st, "stur " + fpName(b.reg, size) + ", " + where) }
+            return
+        }
+        unsupported(st, line)
+    end
+
+    fn vectorLogic(st: *State, name: string, a: Operand, b: Operand, line: string)
+    begin
+        if a.kind != kindRegister() || a.fp != 1 {
+            unsupported(st, line)
+            return
+        }
+        var s: int := b.reg
+        if b.kind = kindMemory() {
+            var where: string := place(st, b, 9)
+            emit(st, "ldur q16, " + where)
+            s := 16
+        }
+        var dv: string := "v" + token.number(a.reg) + ".16b"
+        var sv: string := "v" + token.number(s) + ".16b"
+        if name = "xorpd" || name = "xorps" || name = "pxor" { emit(st, "eor " + dv + ", " + dv + ", " + sv) }
+        if name = "andpd" || name = "andps" || name = "pand" { emit(st, "and " + dv + ", " + dv + ", " + sv) }
+        if name = "orpd" || name = "orps" || name = "por" { emit(st, "orr " + dv + ", " + dv + ", " + sv) }
+        if name = "andnpd" || name = "andnps" || name = "pandn" { emit(st, "bic " + dv + ", " + sv + ", " + dv) }
+    end
+
+    fn convert(st: *State, name: string, a: Operand, b: Operand, line: string)
+    begin
+        if name = "cvtsi2sd" || name = "cvtsi2ss" {
+            var target: string := "d" + token.number(a.reg)
+            if name = "cvtsi2ss" { target := "s" + token.number(a.reg) }
+            if b.kind = kindRegister() && b.fp = 0 {
+                emit(st, "scvtf " + target + ", " + r(b.reg, b.size))
+                return
+            }
+            if b.kind = kindMemory() {
+                var size: int := b.size
+                if size = 0 { size := 8 }
+                load(st, b, 10, size, 0)
+                emit(st, "scvtf " + target + ", " + r(10, size))
+                return
+            }
+        }
+        if name = "cvttsd2si" || name = "cvtsd2si" || name = "cvttss2si" || name = "cvtss2si" {
+            var s: int := 8
+            if name = "cvttss2si" || name = "cvtss2si" { s := 4 }
+            var operation: string := "fcvtzs "
+            if name = "cvtsd2si" || name = "cvtss2si" { operation := "fcvtns " }
+            var from: int := fpSource(st, b, s)
+            if a.kind = kindRegister() && a.fp = 0 && from >= 0 {
+                emit(st, operation + r(a.reg, a.size) + ", " + fpName(from, s))
+                return
+            }
+        }
+        if name = "cvtsd2ss" {
+            var from: int := fpSource(st, b, 8)
+            if from >= 0 {
+                emit(st, "fcvt s" + token.number(a.reg) + ", d" + token.number(from))
+                return
+            }
+        }
+        if name = "cvtss2sd" {
+            var from: int := fpSource(st, b, 4)
+            if from >= 0 {
+                emit(st, "fcvt d" + token.number(a.reg) + ", s" + token.number(from))
+                return
+            }
+        }
+        unsupported(st, line)
+    end
+
+    // ---- integer instructions ----
+
+    // add sub and or xor cmp test (and adc-free forms) with every operand shape
+    fn arithmetic(st: *State, name: string, a: Operand, b: Operand, line: string)
+    begin
+        var size: int := sizeOf(a, b)
+        st.fpFlags := 0
+        if a.kind = kindImmediate() || (a.kind = kindMemory() && b.kind = kindMemory()) {
+            unsupported(st, line)
+            return
+        }
+        // small sizes: work on values shifted to the top of a w register, so the flags are those of the byte/word
+        if size = 1 || size = 2 {
+            var top: string := "#24"
+            if size = 2 { top := "#16" }
+            var left: int := source(st, a, 10, size)
+            var right: int := source(st, b, 11, size)
+            if name = "cmp" || name = "test" {
+                emit(st, "lsl w12, " + w(left) + ", " + top)
+                emit(st, "lsl w13, " + w(right) + ", " + top)
+                if name = "cmp" { emit(st, "cmp w12, w13") } else { emit(st, "tst w12, w13") }
+                return
+            }
+            if name = "add" { emit(st, "add w12, " + w(left) + ", " + w(right)) }
+            if name = "sub" { emit(st, "sub w12, " + w(left) + ", " + w(right)) }
+            if name = "and" { emit(st, "and w12, " + w(left) + ", " + w(right)) }
+            if name = "or" { emit(st, "orr w12, " + w(left) + ", " + w(right)) }
+            if name = "xor" { emit(st, "eor w12, " + w(left) + ", " + w(right)) }
+            result(st, a, 12, size, 13)
+            flagsOf(st, 12, size)
+            return
+        }
+        // the destination's value
+        var target: int := a.reg
+        if a.kind = kindMemory() {
+            load(st, a, 10, size, 0)
+            target := 10
+        }
+        // the source: an immediate add/sub/cmp form when it fits, else a register
+        var immediate: string := ""
+        if b.kind = kindImmediate() && (name = "add" || name = "sub" || name = "cmp") && b.value >= 0 && b.value < 4096 { immediate := "#" + token.number(b.value) }
+        var operation: string := name
+        if b.kind = kindImmediate() && (name = "add" || name = "sub" || name = "cmp") && b.value < 0 && b.value > -4096 {
+            immediate := "#" + token.number(0 - b.value)
+            if name = "add" { operation := "sub" }
+            if name = "sub" { operation := "add" }
+            if name = "cmp" { operation := "cmn" }
+        }
+        var right: string := immediate
+        if str.length(right) = 0 {
+            var value: Operand := b
+            if b.kind = kindImmediate() && size = 4 { value.value := b.value & 4294967295 }
+            right := r(source(st, value, 11, size), size)
+        }
+        var t: string := r(target, size)
+        if operation = "cmp" || operation = "cmn" {
+            emit(st, operation + " " + t + ", " + right)
+            return
+        }
+        if operation = "test" {
+            if st.flags = 0 { return }
+            if t = right { emit(st, "cmp " + t + ", #0") }
+            else {
+                emit(st, "and " + r(15, size) + ", " + t + ", " + right)
+                emit(st, "cmp " + r(15, size) + ", #0")
+            }
+            return
+        }
+        if operation = "add" {
+            if st.flags = 0 { emit(st, "add " + t + ", " + t + ", " + right) }
+            else {
+                emit(st, "adds " + t + ", " + t + ", " + right)
+                carryFromAdd(st)
+            }
+        }
+        if operation = "sub" {
+            if st.flags = 0 { emit(st, "sub " + t + ", " + t + ", " + right) } else { emit(st, "subs " + t + ", " + t + ", " + right) }
+        }
+        if operation = "and" { emit(st, "and " + t + ", " + t + ", " + right) }
+        if operation = "or" { emit(st, "orr " + t + ", " + t + ", " + right) }
+        if operation = "xor" { emit(st, "eor " + t + ", " + t + ", " + right) }
+        if operation = "and" || operation = "or" || operation = "xor" { flagsOf(st, target, size) }
+        if a.kind = kindMemory() { store(st, a, 10, size, 12) }
+    end
+
+    fn move(st: *State, a: Operand, b: Operand, line: string)
+    begin
+        if a.fp != 0 || b.fp != 0 {
+            moveFloat(st, "movq", a, b, line)
+            return
+        }
+        var size: int := sizeOf(a, b)
+        if a.kind = kindRegister() {
+            if b.kind = kindRegister() {
+                if size = 8 || size = 4 { emit(st, "mov " + r(a.reg, size) + ", " + r(b.reg, size)) }
+                if size = 2 { emit(st, "bfi " + x(a.reg) + ", " + x(b.reg) + ", #0, #16") }
+                if size = 1 { emit(st, "bfi " + x(a.reg) + ", " + x(b.reg) + ", #0, #8") }
+                return
+            }
+            if b.kind = kindImmediate() {
+                if size = 8 || size = 4 {
+                    constant(st, a.reg, b.value, size)
+                    return
+                }
+                constant(st, 10, b.value, 8)
+                result(st, a, 10, size, 11)
+                return
+            }
+            if b.kind = kindMemory() {
+                if size = 8 || size = 4 {
+                    load(st, b, a.reg, size, 0)
+                    return
+                }
+                load(st, b, 10, size, 0)
+                result(st, a, 10, size, 11)
+                return
+            }
+            if b.kind = kindSymbol() {
+                // mov reg, OFFSET-less symbol is an address
+                symbolAddress(st, a.reg, b.symbol)
+                return
+            }
+        }
+        if a.kind = kindMemory() {
+            var value: int := source(st, b, 10, 8)
+            store(st, a, value, size, 11)
+            return
+        }
+        unsupported(st, line)
+    end
+
+    fn extend(st: *State, name: string, a: Operand, b: Operand, line: string)
+    begin
+        var signed: int := 0
+        if name = "movsx" || name = "movsxd" { signed := 1 }
+        var from: int := b.size
+        if name = "movsxd" { from := 4 }
+        if a.kind != kindRegister() {
+            unsupported(st, line)
+            return
+        }
+        if b.kind = kindMemory() {
+            if from = 0 { from := 1 }
+            load(st, b, 10, from, signed)
+            if a.size = 4 { emit(st, "mov " + w(a.reg) + ", w10") } else { emit(st, "mov " + x(a.reg) + ", x10") }
+            return
+        }
+        if b.kind = kindRegister() {
+            var into: string := r(a.reg, a.size)
+            if signed = 1 {
+                if from = 1 { emit(st, "sxtb " + into + ", " + w(b.reg)) }
+                if from = 2 { emit(st, "sxth " + into + ", " + w(b.reg)) }
+                if from = 4 { emit(st, "sxtw " + x(a.reg) + ", " + w(b.reg)) }
+            }
+            else {
+                if from = 1 { emit(st, "uxtb " + w(a.reg) + ", " + w(b.reg)) }
+                if from = 2 { emit(st, "uxth " + w(a.reg) + ", " + w(b.reg)) }
+            }
+            return
+        }
+        unsupported(st, line)
+    end
+
+    fn unary(st: *State, name: string, a: Operand, line: string)
+    begin
+        var size: int := a.size
+        if size = 0 { size := 8 }
+        st.fpFlags := 0
+        var target: int := a.reg
+        if a.kind = kindMemory() {
+            load(st, a, 10, size, 0)
+            target := 10
+        }
+        else {
+            if a.kind != kindRegister() {
+                unsupported(st, line)
+                return
+            }
+        }
+        if size = 1 || size = 2 {
+            if a.kind = kindRegister() {
+                emit(st, "mov w10, " + w(a.reg))
+                target := 10
+            }
+            if name = "inc" { emit(st, "add w10, w10, #1") }
+            if name = "dec" { emit(st, "sub w10, w10, #1") }
+            if name = "neg" { emit(st, "neg w10, w10") }
+            if name = "not" { emit(st, "mvn w10, w10") }
+            result(st, a, 10, size, 11)
+            if name != "not" { flagsOf(st, 10, size) }
+            return
+        }
+        var t: string := r(target, size)
+        var s: string := ""
+        if st.flags != 0 { s := "s" }
+        if name = "inc" { emit(st, "add" + s + " " + t + ", " + t + ", #1") }
+        if name = "dec" { emit(st, "sub" + s + " " + t + ", " + t + ", #1") }
+        if name = "neg" { emit(st, "neg" + s + " " + t + ", " + t) }
+        if name = "not" { emit(st, "mvn " + t + ", " + t) }
+        if a.kind = kindMemory() { store(st, a, 10, size, 11) }
+    end
+
+    fn shift(st: *State, name: string, a: Operand, b: Operand, line: string)
+    begin
+        var size: int := a.size
+        if size = 0 { size := 8 }
+        st.fpFlags := 0
+        var operation: string := "lsl"
+        if name = "shr" { operation := "lsr" }
+        if name = "sar" { operation := "asr" }
+        if name = "rol" || name = "ror" { operation := "ror" }
+        var target: int := a.reg
+        if a.kind = kindMemory() {
+            load(st, a, 10, size, 0)
+            target := 10
+        }
+        var work: int := target
+        var width: int := size
+        if size = 1 || size = 2 {
+            // the byte or word, extended (sign-extended for sar), shifted as a 32-bit value
+            if a.kind = kindRegister() {
+                if name = "sar" {
+                    if size = 1 { emit(st, "sxtb w10, " + w(a.reg)) } else { emit(st, "sxth w10, " + w(a.reg)) }
+                }
+                else {
+                    if size = 1 { emit(st, "uxtb w10, " + w(a.reg)) } else { emit(st, "uxth w10, " + w(a.reg)) }
+                }
+            }
+            work := 10
+            width := 4
+        }
+        var t: string := r(work, width)
+        var carry: int := 0
+        if b.kind = kindImmediate() {
+            var count: int := b.value & 63
+            if width = 4 { count := b.value & 31 }
+            if count = 0 { return }
+            // x86 CF is the last bit shifted out: kept in x14 when a later instruction reads it
+            if st.flags = 2 && (name = "shl" || name = "sal" || name = "shr" || name = "sar") && size >= 4 {
+                var bit: int := count - 1
+                if name = "shl" || name = "sal" { bit := width * 8 - count }
+                emit(st, "ubfx x14, " + x(work) + ", #" + token.number(bit) + ", #1")
+                carry := 1
+            }
+            if name = "rol" {
+                if width = 8 { count := (64 - count) & 63 } else { count := (32 - count) & 31 }
+            }
+            emit(st, operation + " " + t + ", " + t + ", #" + token.number(count))
+        }
+        else {
+            if b.kind != kindRegister() || b.reg != 3 {
+                unsupported(st, line)
+                return
+            }
+            if name = "rol" {
+                emit(st, "neg " + r(11, width) + ", " + r(3, width))
+                emit(st, "ror " + t + ", " + t + ", " + r(11, width))
+            }
+            else { emit(st, operation + " " + t + ", " + t + ", " + r(3, width)) }
+        }
+        if size = 1 || size = 2 { result(st, a, 10, size, 11) }
+        else {
+            if a.kind = kindMemory() { store(st, a, 10, size, 11) }
+        }
+        flagsOf(st, work, width)
+        if carry = 1 {
+            // C := !CF (CF set reads as "lo"); N and Z stay from the result
+            emit(st, "mrs x15, nzcv")
+            emit(st, "bfi x15, x14, #29, #1")
+            emit(st, "eor x15, x15, #536870912")
+            emit(st, "msr nzcv, x15")
+        }
+    end
+
+    // the 1-operand forms: mul, imul, div, idiv (rdx:rax)
+    fn wide(st: *State, name: string, a: Operand, line: string)
+    begin
+        var size: int := a.size
+        if size = 0 { size := 8 }
+        var s: int := source(st, a, 10, size)
+        st.fpFlags := 0
+        if size = 4 {
+            if name = "div" {
+                emit(st, "udiv w11, w6, " + w(s))
+                emit(st, "msub w2, w11, " + w(s) + ", w6")
+                emit(st, "mov w6, w11")
+                return
+            }
+            if name = "idiv" {
+                emit(st, "sdiv w11, w6, " + w(s))
+                emit(st, "msub w2, w11, " + w(s) + ", w6")
+                emit(st, "mov w6, w11")
+                return
+            }
+            unsupported(st, line)
+            return
+        }
+        if name = "mul" {
+            emit(st, "umulh x11, x6, " + x(s))
+            emit(st, "mul x6, x6, " + x(s))
+            emit(st, "mov x2, x11")
+            return
+        }
+        if name = "imul" {
+            emit(st, "smulh x11, x6, " + x(s))
+            emit(st, "mul x6, x6, " + x(s))
+            emit(st, "mov x2, x11")
+            return
+        }
+        // rdx is 0 (div) or the sign of rax (idiv, after cqo) in the generated code
+        if name = "div" { emit(st, "udiv x11, x6, " + x(s)) } else { emit(st, "sdiv x11, x6, " + x(s)) }
+        emit(st, "msub x2, x11, " + x(s) + ", x6")
+        emit(st, "mov x6, x11")
+    end
+
+    fn multiply(st: *State, operands: [3]Operand, count: int, line: string)
+    begin
+        if count = 1 {
+            wide(st, "imul", operands[0], line)
+            return
+        }
+        var a: Operand := operands[0]
+        if a.kind != kindRegister() {
+            unsupported(st, line)
+            return
+        }
+        var size: int := a.size
+        st.fpFlags := 0
+        if count = 2 {
+            var s: int := source(st, operands[1], 10, size)
+            emit(st, "mul " + r(a.reg, size) + ", " + r(a.reg, size) + ", " + r(s, size))
+            return
+        }
+        var s: int := source(st, operands[1], 10, size)
+        constant(st, 11, operands[2].value, 8)
+        emit(st, "mul " + r(a.reg, size) + ", " + r(s, size) + ", " + r(11, size))
+    end
+
+    // bt bts btr btc: the selected bit goes to CF (ARM: C clear, as x86 CF corresponds to "lo" here)
+    fn bits(st: *State, name: string, a: Operand, b: Operand, line: string)
+    begin
+        var size: int := a.size
+        if size = 0 { size := 8 }
+        st.fpFlags := 0
+        var target: int := a.reg
+        if a.kind = kindMemory() {
+            if b.kind != kindImmediate() {
+                unsupported(st, line)
+                return
+            }
+            load(st, a, 10, size, 0)
+            target := 10
+        }
+        var t: string := r(target, size)
+        var mask: int := 63
+        if size = 4 { mask := 31 }
+        // x12 := 1 << bit
+        if b.kind = kindImmediate() { constant(st, 12, 1 << (b.value & mask), 8) }
+        else {
+            emit(st, "mov x12, #1")
+            emit(st, "lsl " + r(12, size) + ", " + r(12, size) + ", " + r(b.reg, size))
+        }
+        emit(st, "and " + r(13, size) + ", " + t + ", " + r(12, size))
+        if name = "bts" { emit(st, "orr " + t + ", " + t + ", " + r(12, size)) }
+        if name = "btr" { emit(st, "bic " + t + ", " + t + ", " + r(12, size)) }
+        if name = "btc" { emit(st, "eor " + t + ", " + t + ", " + r(12, size)) }
+        if a.kind = kindMemory() && name != "bt" { store(st, a, 10, size, 11) }
+        // C := (bit == 0): 0 - (bit != 0) borrows exactly when the bit is set
+        emit(st, "cmp " + r(13, size) + ", #0")
+        emit(st, "cset w13, ne")
+        emit(st, "cmp wzr, w13")
+    end
+
+    fn exchange(st: *State, a: Operand, b: Operand, line: string)
+    begin
+        var size: int := sizeOf(a, b)
+        if a.kind = kindRegister() && b.kind = kindRegister() {
+            emit(st, "mov x9, " + x(a.reg))
+            if size = 8 || size = 4 {
+                emit(st, "mov " + r(a.reg, size) + ", " + r(b.reg, size))
+                emit(st, "mov " + r(b.reg, size) + ", " + r(9, size))
+                return
+            }
+        }
+        var m: Operand := a
+        var reg: Operand := b
+        if b.kind = kindMemory() {
+            m := b
+            reg := a
+        }
+        if m.kind = kindMemory() && reg.kind = kindRegister() && (size = 8 || size = 4) {
+            address(st, m, 9)
+            label(st, "1")
+            emit(st, "ldaxr " + r(10, size) + ", [x9]")
+            emit(st, "stlxr w11, " + r(reg.reg, size) + ", [x9]")
+            emit(st, "cbnz w11, 1b")
+            emit(st, "dmb ish")
+            emit(st, "mov " + r(reg.reg, size) + ", " + r(10, size))
+            return
+        }
+        unsupported(st, line)
+    end
+
+    // lock-prefixed (and plain) cmpxchg / xadd / inc / dec / add / sub / and / or / xor on memory
+    fn atomic(st: *State, name: string, a: Operand, b: Operand, line: string)
+    begin
+        var size: int := a.size
+        if size = 0 { size := sizeOf(a, b) }
+        if a.kind != kindMemory() || (size != 8 && size != 4) {
+            unsupported(st, line)
+            return
+        }
+        st.fpFlags := 0
+        address(st, a, 9)
+        var right: string := ""
+        if b.kind = kindRegister() { right := r(b.reg, size) }
+        if b.kind = kindImmediate() {
+            constant(st, 12, b.value, size)
+            right := r(12, size)
+        }
+        var old: string := r(10, size)
+        var new: string := r(13, size)
+        if name = "cmpxchg" {
+            label(st, "1")
+            emit(st, "ldaxr " + old + ", [x9]")
+            emit(st, "cmp " + old + ", " + r(6, size))
+            emit(st, "b.ne 2f")
+            emit(st, "stlxr w11, " + right + ", [x9]")
+            emit(st, "cbnz w11, 1b")
+            label(st, "2")
+            emit(st, "dmb ish")
+            emit(st, "mov " + r(6, size) + ", " + old)
+            return
+        }
+        label(st, "1")
+        emit(st, "ldaxr " + old + ", [x9]")
+        if name = "xadd" || name = "add" { emit(st, "adds " + new + ", " + old + ", " + right) }
+        if name = "sub" { emit(st, "subs " + new + ", " + old + ", " + right) }
+        if name = "inc" { emit(st, "adds " + new + ", " + old + ", #1") }
+        if name = "dec" { emit(st, "subs " + new + ", " + old + ", #1") }
+        if name = "and" { emit(st, "ands " + new + ", " + old + ", " + right) }
+        if name = "or" { emit(st, "orr " + new + ", " + old + ", " + right) }
+        if name = "xor" { emit(st, "eor " + new + ", " + old + ", " + right) }
+        emit(st, "stlxr w11, " + new + ", [x9]")
+        emit(st, "cbnz w11, 1b")
+        emit(st, "dmb ish")
+        if name = "or" || name = "xor" { emit(st, "cmp " + new + ", #0") }
+        if name = "xadd" { emit(st, "mov " + right + ", " + old) }
+    end
+
+    // rep movsb/movsq/stosb/stosq/stosd and repe cmpsb; x27 is the direction flag
+    fn repeat(st: *State, prefix: string, name: string, line: string)
+    begin
+        var step: int := 1
+        if name = "movsq" || name = "stosq" { step := 8 }
+        if name = "movsd" || name = "stosd" { step := 4 }
+        if name = "movsw" || name = "stosw" { step := 2 }
+        var reg: string := "w9"
+        if step = 8 { reg := "x9" }
+        var suffix: string := ""
+        if step = 1 { suffix := "b" }
+        if step = 2 { suffix := "h" }
+        if prefix = "rep" && (name = "movsb" || name = "movsq" || name = "movsd" || name = "movsw") {
+            emit(st, "cbz x3, 3f")
+            emit(st, "cbnz x27, 2f")
+            label(st, "1")
+            emit(st, "ldr" + suffix + " " + reg + ", [x1], #" + token.number(step))
+            emit(st, "str" + suffix + " " + reg + ", [x0], #" + token.number(step))
+            emit(st, "subs x3, x3, #1")
+            emit(st, "b.ne 1b")
+            emit(st, "b 3f")
+            label(st, "2")
+            emit(st, "ldr" + suffix + " " + reg + ", [x1], #-" + token.number(step))
+            emit(st, "str" + suffix + " " + reg + ", [x0], #-" + token.number(step))
+            emit(st, "subs x3, x3, #1")
+            emit(st, "b.ne 2b")
+            label(st, "3")
+            return
+        }
+        if prefix = "rep" && (name = "stosb" || name = "stosq" || name = "stosd" || name = "stosw") {
+            var value: string := "w6"
+            if step = 8 { value := "x6" }
+            emit(st, "cbz x3, 2f")
+            label(st, "1")
+            emit(st, "str" + suffix + " " + value + ", [x0], #" + token.number(step))
+            emit(st, "subs x3, x3, #1")
+            emit(st, "b.ne 1b")
+            label(st, "2")
+            return
+        }
+        if (prefix = "repe" || prefix = "repz") && name = "cmpsb" {
+            st.fpFlags := 0
+            emit(st, "cbz x3, 3f")
+            label(st, "1")
+            emit(st, "ldrb w9, [x1], #1")
+            emit(st, "ldrb w10, [x0], #1")
+            emit(st, "sub x3, x3, #1")
+            emit(st, "lsl w9, w9, #24")
+            emit(st, "lsl w10, w10, #24")
+            emit(st, "cmp w9, w10")
+            emit(st, "b.ne 3f")
+            emit(st, "cbnz x3, 1b")
+            label(st, "3")
+            return
+        }
+        unsupported(st, line)
+    end
+
+    fn push(st: *State, a: Operand, line: string)
+    begin
+        var value: int := source(st, a, 10, 8)
+        emit(st, "str " + x(value) + ", [x28, #-8]!")
+    end
+
+    fn pop(st: *State, a: Operand, line: string)
+    begin
+        if a.kind = kindRegister() && a.fp = 0 {
+            emit(st, "ldr " + x(a.reg) + ", [x28], #8")
+            return
+        }
+        if a.kind = kindMemory() {
+            emit(st, "ldr x10, [x28], #8")
+            store(st, a, 10, 8, 11)
+            return
+        }
+        unsupported(st, line)
+    end
+
+    // ---- one line ----
+
+    fn split(text: string, operands: *[3]Operand): int
+    begin
+        var count: int := 0
+        var depth: int := 0
+        var start: int := 0
+        var position: int := 0
+        var size: int := str.length(text)
+        while position <= size {
+            var c: int := 0
+            if position < size { c := str.char(text, position) }
+            if c = '[' { depth := depth + 1 }
+            if c = ']' { depth := depth - 1 }
+            if position = size || (c = ',' && depth = 0) {
+                var piece: string := trimmed(str.slice(text, start, position))
+                if str.length(piece) > 0 && count < 3 {
+                    (*operands)[count] := operand(piece)
+                    count := count + 1
+                }
+                start := position + 1
+            }
+            position := position + 1
+        }
+        return count
+    end
+
+    fn instruction(st: *State, line: string)
+    begin
+        st.flags := flagUse(st)
+        var text: string := trimmed(line)
+        var space: int := str.find(text, " ")
+        var name: string := text
+        var rest: string := ""
+        if space >= 0 {
+            name := str.slice(text, 0, space)
+            rest := trimmed(str.slice(text, space + 1, str.length(text)))
+        }
+        // prefixes
+        if name = "lock" {
+            var inner: int := str.find(rest, " ")
+            var operation: string := rest
+            var args: string := ""
+            if inner >= 0 {
+                operation := str.slice(rest, 0, inner)
+                args := str.slice(rest, inner + 1, str.length(rest))
+            }
+            var lockOperands: [3]Operand
+            var lockCount: int := split(args, &lockOperands)
+            var second: Operand := blank()
+            if lockCount > 1 { second := lockOperands[1] }
+            atomic(st, operation, lockOperands[0], second, line)
+            return
+        }
+        if name = "rep" || name = "repe" || name = "repz" {
+            repeat(st, name, trimmed(rest), line)
+            return
+        }
+        var operands: [3]Operand
+        var count: int := split(rest, &operands)
+        var a: Operand := blank()
+        var b: Operand := blank()
+        if count > 0 { a := operands[0] }
+        if count > 1 { b := operands[1] }
+        if a.fp = 2 || b.fp = 2 || (str.length(name) > 1 && str.char(name, 0) = 'v' && name != "vzeroupper") {
+            // AVX: only on paths a cpuid check (which reports no features here) never takes
+            emit(st, "udf #2")
+            return
+        }
+        if name = "mov" {
+            move(st, a, b, line)
+            return
+        }
+        if name = "movzx" || name = "movsx" || name = "movsxd" {
+            extend(st, name, a, b, line)
+            return
+        }
+        if name = "lea" {
+            if a.kind = kindRegister() && b.kind = kindMemory() {
+                if a.size = 8 { address(st, b, a.reg) }
+                else {
+                    address(st, b, 10)
+                    emit(st, "mov " + w(a.reg) + ", w10")
+                }
+                return
+            }
+            unsupported(st, line)
+            return
+        }
+        if name = "add" || name = "sub" || name = "and" || name = "or" || name = "xor" || name = "cmp" || name = "test" {
+            if name = "xor" && a.kind = kindRegister() && b.kind = kindRegister() && a.reg = b.reg && a.fp = 0 && (a.size = 4 || a.size = 8) {
+                emit(st, "mov " + x(a.reg) + ", #0")
+                if st.flags != 0 { emit(st, "cmp xzr, xzr") }
+                st.fpFlags := 0
+                return
+            }
+            arithmetic(st, name, a, b, line)
+            return
+        }
+        if name = "inc" || name = "dec" || name = "neg" || name = "not" {
+            unary(st, name, a, line)
+            return
+        }
+        if name = "shl" || name = "sal" || name = "shr" || name = "sar" || name = "rol" || name = "ror" {
+            shift(st, name, a, b, line)
+            return
+        }
+        if name = "imul" {
+            multiply(st, operands, count, line)
+            return
+        }
+        if name = "mul" || name = "div" || name = "idiv" {
+            wide(st, name, a, line)
+            return
+        }
+        if name = "cqo" {
+            emit(st, "asr x2, x6, #63")
+            return
+        }
+        if name = "cdq" {
+            emit(st, "asr w2, w6, #31")
+            return
+        }
+        if name = "cdqe" {
+            emit(st, "sxtw x6, w6")
+            return
+        }
+        if name = "bt" || name = "bts" || name = "btr" || name = "btc" {
+            bits(st, name, a, b, line)
+            return
+        }
+        if name = "bsf" || name = "tzcnt" {
+            var s: int := source(st, b, 10, sizeOf(a, b))
+            emit(st, "rbit " + r(11, a.size) + ", " + r(s, a.size))
+            emit(st, "clz " + r(a.reg, a.size) + ", " + r(11, a.size))
+            if st.flags != 0 { emit(st, "cmp " + r(s, a.size) + ", #0") }
+            st.fpFlags := 0
+            return
+        }
+        if name = "xchg" {
+            exchange(st, a, b, line)
+            return
+        }
+        if name = "cmpxchg" || name = "xadd" {
+            atomic(st, name, a, b, line)
+            return
+        }
+        if name = "push" {
+            push(st, a, line)
+            return
+        }
+        if name = "pop" {
+            pop(st, a, line)
+            return
+        }
+        if name = "call" {
+            call(st, a, line)
+            return
+        }
+        if name = "ret" {
+            emit(st, "ldr x30, [x28], #8")
+            emit(st, "ret")
+            return
+        }
+        if name = "leave" {
+            emit(st, "mov x28, x29")
+            emit(st, "ldr x29, [x28], #8")
+            return
+        }
+        if name = "jmp" {
+            if a.kind = kindSymbol() { emit(st, "b " + numeric(a.symbol)) }
+            else {
+                if a.kind = kindRegister() && a.fp = 0 { emit(st, "br " + x(a.reg)) }
+                else {
+                    if a.kind = kindMemory() {
+                        load(st, a, 10, 8, 0)
+                        emit(st, "br x10")
+                    }
+                    else { unsupported(st, line) }
+                }
+            }
+            return
+        }
+        if str.length(name) >= 2 && str.char(name, 0) = 'j' {
+            var code: string := conditionFor(st, str.slice(name, 1, str.length(name)))
+            if str.length(code) = 0 || a.kind != kindSymbol() {
+                unsupported(st, line)
+                return
+            }
+            jump(st, code, numeric(a.symbol))
+            return
+        }
+        if str.length(name) >= 4 && str.slice(name, 0, 3) = "set" {
+            var code: string := conditionFor(st, str.slice(name, 3, str.length(name)))
+            if str.length(code) = 0 {
+                unsupported(st, line)
+                return
+            }
+            setFlag(st, 10, code)
+            result(st, a, 10, 1, 11)
+            return
+        }
+        if str.length(name) >= 5 && str.slice(name, 0, 4) = "cmov" {
+            var code: string := conditionFor(st, str.slice(name, 4, str.length(name)))
+            if str.length(code) = 0 || a.kind != kindRegister() {
+                unsupported(st, line)
+                return
+            }
+            var size: int := a.size
+            var s: int := source(st, b, 10, size)
+            if code = "eq*" || code = "ne*" {
+                setFlag(st, 11, code)
+                emit(st, "cmp w11, #0")
+                emit(st, "csel " + r(a.reg, size) + ", " + r(s, size) + ", " + r(a.reg, size) + ", ne")
+                return
+            }
+            emit(st, "csel " + r(a.reg, size) + ", " + r(s, size) + ", " + r(a.reg, size) + ", " + code)
+            return
+        }
+        if name = "movsd" || name = "movss" || name = "movapd" || name = "movaps" || name = "movupd" || name = "movups" || name = "movdqa" || name = "movdqu" || name = "movq" || name = "movd" {
+            if name = "movsd" && count = 0 {
+                repeat(st, "", "movsd", line)
+                return
+            }
+            moveFloat(st, name, a, b, line)
+            return
+        }
+        if name = "addsd" || name = "subsd" || name = "mulsd" || name = "divsd" || name = "sqrtsd" || name = "maxsd" || name = "minsd" || name = "ucomisd" || name = "comisd" || name = "addss" || name = "subss" || name = "mulss" || name = "divss" || name = "sqrtss" || name = "ucomiss" || name = "comiss" || name = "maxss" || name = "minss" {
+            fpArithmetic(st, name, a, b, line)
+            return
+        }
+        if name = "xorpd" || name = "xorps" || name = "pxor" || name = "andpd" || name = "andps" || name = "pand" || name = "orpd" || name = "orps" || name = "por" || name = "andnpd" || name = "andnps" || name = "pandn" {
+            vectorLogic(st, name, a, b, line)
+            return
+        }
+        if name = "cvtsi2sd" || name = "cvtsi2ss" || name = "cvttsd2si" || name = "cvtsd2si" || name = "cvttss2si" || name = "cvtss2si" || name = "cvtsd2ss" || name = "cvtss2sd" {
+            convert(st, name, a, b, line)
+            return
+        }
+        if name = "syscall" {
+            emit(st, "bl xe.arm.syscall")
+            return
+        }
+        if name = "cpuid" {
+            emit(st, "mov x6, #0")
+            emit(st, "mov x19, #0")
+            emit(st, "mov x3, #0")
+            emit(st, "mov x2, #0")
+            return
+        }
+        if name = "xgetbv" {
+            emit(st, "mov x6, #0")
+            emit(st, "mov x2, #0")
+            return
+        }
+        if name = "cld" {
+            emit(st, "mov x27, #0")
+            return
+        }
+        if name = "std" {
+            emit(st, "mov x27, #1")
+            return
+        }
+        if name = "ud2" {
+            emit(st, "udf #0")
+            return
+        }
+        if name = "pause" {
+            emit(st, "yield")
+            return
+        }
+        if name = "nop" || name = "vzeroupper" || name = "mfence" || name = "lfence" || name = "sfence" {
+            if name = "mfence" { emit(st, "dmb ish") }
+            else { emit(st, "nop") }
+            return
+        }
+        unsupported(st, line)
+    end
+
+    // ---- whole file ----
+
+    fn isLabelLine(text: string): int
+    begin
+        var size: int := str.length(text)
+        if size < 2 || str.char(text, size - 1) != ':' || str.char(text, 0) = ' ' { return 0 }
+        return str.find(text, " ") < 0
+    end
+
+    // Records which function every label belongs to (a function starts at each non-.L label), so branches within a
+    // function use the short conditional form.
+    fn indexLabels(assembly: string)
+    begin
+        var start: int := 0
+        var position: int := 0
+        var function: int := 0
+        var size: int := str.length(assembly)
+        while position <= size {
+            if position = size || str.char(assembly, position) = 10 {
+                if position > start {
+                    var line: string := str.slice(assembly, start, position)
+                    if isLabelLine(line) = 1 {
+                        var name: string := str.slice(line, 0, str.length(line) - 1)
+                        if isLocal(name) = 0 { function := function + 1 }
+                        memo.put("#arm64:" + numeric(name), token.number(function))
+                    }
+                }
+                start := position + 1
+            }
+            position := position + 1
+        }
+    end
+
+    fn directive(st: *State, text: string)
+    begin
+        if str.find(text, ".intel_syntax") = 0 { return }
+        if str.find(text, ".align ") = 0 {
+            st.out := str.append(st.out, ".balign " + str.slice(text, 7, str.length(text)) + token.character(10))
+            return
+        }
+        if text = ".global _start" {
+            st.out := str.append(st.out, ".global xe.x86.start" + token.character(10))
+            return
+        }
+        if str.find(text, ".type _start") = 0 { return }
+        st.out := str.append(st.out, text + token.character(10))
+    end
+
+    // The AArch64 assembly for x86 assembly text. On failure (an instruction the translator does not know) the result
+    // is "" and problem() names the first such line.
+    fn translate(assembly: string, macho: int): string
+    begin
+        indexLabels(assembly)
+        var st: *State := alloc(sizeof(State))
+        st.out := str.builder("")
+        st.fpFlags := 0
+        st.function := 0
+        st.macho := macho
+        st.failed := 0
+        st.problem := ""
+        st.source := assembly
+        st.next := 0
+        st.flags := 2
+        var native: int := 0
+        var start: int := 0
+        var position: int := 0
+        var size: int := str.length(assembly)
+        while position <= size {
+            if position = size || str.char(assembly, position) = 10 {
+                if position > start {
+                    var line: string := str.slice(assembly, start, position)
+                    var text: string := trimmed(line)
+                    // "#arm64" .. "#end" in an asm block: native AArch64, copied as it is
+                    if text = "#arm64" {
+                        native := 1
+                        text := ""
+                    }
+                    if text = "#end" && native = 1 {
+                        native := 0
+                        text := ""
+                    }
+                    if native = 1 && str.length(text) > 0 {
+                        st.out := str.append(st.out, text + token.character(10))
+                        text := ""
+                    }
+                    if str.length(text) > 0 {
+                        if isLabelLine(line) = 1 {
+                            var name: string := str.slice(line, 0, str.length(line) - 1)
+                            if isLocal(name) = 0 { st.function := st.function + 1 }
+                            if name = "_start" { label(st, "xe.x86.start") }
+                            else { label(st, numeric(name)) }
+                        }
+                        else {
+                            if str.char(text, 0) = '.' { directive(st, text) }
+                            else {
+                                st.next := position + 1
+                                // ordering markers of the runtime (comments to the x86 assembler): x86 keeps stores in
+                                // order, AArch64 needs barriers at the places other threads synchronize on
+                                if text = "# release" { emit(st, "dmb ish") }
+                                if text = "# acquire" { emit(st, "dmb ishld") }
+                                if str.char(text, 0) != '#' { instruction(st, line) }
+                            }
+                        }
+                    }
+                }
+                start := position + 1
+            }
+            position := position + 1
+        }
+        if st.failed = 1 {
+            memo.put("#arm64-problem", st.problem)
+            return ""
+        }
+        return st.out
+    end
+
+    fn problem(): string
+    begin
+        return memo.get("#arm64-problem")
+    end
+end

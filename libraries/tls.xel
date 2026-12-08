@@ -1,0 +1,315 @@
+// tls: TLS 1.2 / 1.3 connections over tcp, using the system OpenSSL (see openssl). Certificates are checked against
+// the system trust store, including the host name, and the key exchange prefers the hybrid post-quantum group
+// X25519MLKEM768 (ML-KEM-768 + X25519; OpenSSL 3.5 or newer), falling back to X25519 and the NIST curves.
+//
+//     var ctx: *tls.Context := tls.client()
+//     var conn: *tcp.Conn := tls.connect(ctx, "example.com", 443)
+//     if tcp.ok(conn) = 0 { writeln(tls.problem()) }
+//     tcp.send(conn, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+//     writeln(tcp.read_line(conn))                 // the connection reads and writes like any tcp.Conn
+//     writeln(tls.version(conn), " ", tls.group(conn))   // TLSv1.3 X25519MLKEM768
+//     tcp.close(conn)
+//
+// Servers: tls.server("cert.pem", "key.pem"), then tls.accept(ctx, tcp.accept(listener)).
+// Change the algorithms with tls.set_groups / tls.set_min_version (crypto agility); tls.trust adds a CA file
+// (a private CA, or the certificate of a test server).
+uses openssl
+uses ffi
+uses tcp
+uses dns
+uses ip
+uses cstr
+
+module tls
+begin
+    type Context: record
+    begin
+        handle: int
+        server: int
+    end
+
+    global last_problem: string := ""
+
+    // The default key exchange preference: hybrid post-quantum first.
+    fn default_groups(): string
+    begin
+        return "X25519MLKEM768:X25519:secp256r1:secp384r1"
+    end
+
+    // Why the last tls call failed ("" after a success).
+    fn problem(): string
+    begin
+        return last_problem
+    end
+
+    fn fail(message: string): int
+    begin
+        var detail: string := openssl.last_error()
+        if str.length(detail) > 0 { last_problem := message + " (" + detail + ")" }
+        else { last_problem := message }
+        return 0
+    end
+
+    fn ssl_call1(name: string, a: int): int
+    begin
+        return ffi.call1(openssl.ssl(name), a)
+    end
+
+    fn ssl_call2(name: string, a: int, b: int): int
+    begin
+        return ffi.call2(openssl.ssl(name), a, b)
+    end
+
+    fn ssl_call3(name: string, a: int, b: int, c: int): int
+    begin
+        return ffi.call3(openssl.ssl(name), a, b, c)
+    end
+
+    fn ssl_call4(name: string, a: int, b: int, c: int, d: int): int
+    begin
+        return ffi.call4(openssl.ssl(name), a, b, c, d)
+    end
+
+    fn make(method: string, server: int): *tls.Context
+    begin
+        var ctx: *tls.Context := alloc(sizeof(tls.Context))
+        ctx.handle := 0
+        ctx.server := server
+        last_problem := ""
+        if openssl.available() = 0 {
+            last_problem := openssl.problem()
+            return ctx
+        }
+        openssl.clear_errors()
+        ctx.handle := ffi.call1(openssl.ssl("SSL_CTX_new"), ffi.call0(openssl.ssl(method)))
+        if ctx.handle = 0 {
+            fail("cannot create a TLS context")
+            return ctx
+        }
+        set_min_version(ctx, "1.2")
+        set_groups(ctx, default_groups())
+        return ctx
+    end
+
+    // A client context: verifies the server's certificate chain and host name against the system trust store.
+    fn client(): *tls.Context
+    begin
+        var ctx: *tls.Context := make("TLS_client_method", 0)
+        if ctx.handle = 0 { return ctx }
+        if ffi.int32(ssl_call1("SSL_CTX_set_default_verify_paths", ctx.handle)) != 1 { fail("cannot load the system certificates") }
+        ssl_call3("SSL_CTX_set_verify", ctx.handle, 1, 0)
+        return ctx
+    end
+
+    // A client context that does not check certificates. Only for tests: anyone in the middle can read the traffic.
+    fn insecure_client(): *tls.Context
+    begin
+        var ctx: *tls.Context := make("TLS_client_method", 0)
+        if ctx.handle != 0 { ssl_call3("SSL_CTX_set_verify", ctx.handle, 0, 0) }
+        return ctx
+    end
+
+    // A server context with a certificate chain and private key in PEM files.
+    fn server(certificateFile: string, keyFile: string): *tls.Context
+    begin
+        var ctx: *tls.Context := make("TLS_server_method", 1)
+        if ctx.handle = 0 { return ctx }
+        if ffi.int32(ssl_call2("SSL_CTX_use_certificate_chain_file", ctx.handle, ffi.cstr(certificateFile))) != 1 {
+            fail("cannot load the certificate " + certificateFile)
+            free_context(ctx)
+            return ctx
+        }
+        if ffi.int32(ssl_call3("SSL_CTX_use_PrivateKey_file", ctx.handle, ffi.cstr(keyFile), 1)) != 1 || ffi.int32(ssl_call1("SSL_CTX_check_private_key", ctx.handle)) != 1 {
+            fail("cannot load the private key " + keyFile)
+            free_context(ctx)
+        }
+        return ctx
+    end
+
+    fn ok(ctx: *tls.Context): int
+    begin
+        return ctx.handle != 0
+    end
+
+    // Also trust the certificates in a PEM file (a private CA, or a test server's self-signed certificate).
+    fn trust(ctx: *tls.Context, caFile: string): int
+    begin
+        if ctx.handle = 0 { return 0 }
+        if ffi.int32(ssl_call3("SSL_CTX_load_verify_locations", ctx.handle, ffi.cstr(caFile), 0)) != 1 { return fail("cannot load the CA file " + caFile) }
+        return 1
+    end
+
+    // Key exchange groups in order of preference, e.g. "X25519MLKEM768:X25519" or "MLKEM1024" (post-quantum only).
+    fn set_groups(ctx: *tls.Context, groups: string): int
+    begin
+        if ctx.handle = 0 { return 0 }
+        // SSL_CTX_set1_groups_list is a macro for SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, list)
+        if ffi.int32(ssl_call4("SSL_CTX_ctrl", ctx.handle, 92, 0, ffi.cstr(groups))) != 1 {
+            // an OpenSSL without ML-KEM: keep the classical groups
+            openssl.clear_errors()
+            if groups = default_groups() { ssl_call4("SSL_CTX_ctrl", ctx.handle, 92, 0, ffi.cstr("X25519:secp256r1:secp384r1")) }
+            return fail("unsupported key exchange groups " + groups)
+        }
+        return 1
+    end
+
+    // The oldest protocol version accepted: "1.2" or "1.3" (also "TLSv1.2" / "TLSv1.3", as tls.version names them).
+    fn set_min_version(ctx: *tls.Context, version: string): int
+    begin
+        if ctx.handle = 0 { return 0 }
+        var code: int := 771
+        if version = "1.3" || version = "TLSv1.3" { code := 772 }
+        // SSL_CTX_set_min_proto_version = SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, version, NULL)
+        return ffi.int32(ssl_call4("SSL_CTX_ctrl", ctx.handle, 123, code, 0)) = 1
+    end
+
+    fn free_context(ctx: *tls.Context)
+    begin
+        if ctx.handle != 0 { ssl_call1("SSL_CTX_free", ctx.handle) }
+        ctx.handle := 0
+    end
+
+    // ---- the transport functions tcp.Conn calls (see tcp) ----
+    fn receive(session: int, data: int, size: int): int
+    begin
+        var n: int := ffi.int32(ssl_call3("SSL_read", session, data, size))
+        if n > 0 { return n }
+        var reason: int := ffi.int32(ssl_call2("SSL_get_error", session, n))
+        // SSL_ERROR_ZERO_RETURN (6): the peer closed the TLS session; SSL_ERROR_SYSCALL (5) with 0: the socket closed
+        if reason = 6 || reason = 5 { return 0 }
+        return -1
+    end
+
+    fn transmit(session: int, data: int, size: int): int
+    begin
+        var n: int := ffi.int32(ssl_call3("SSL_write", session, data, size))
+        if n > 0 { return n }
+        return -1
+    end
+
+    fn shutdown(session: int, data: int, size: int): int
+    begin
+        ssl_call1("SSL_shutdown", session)
+        ssl_call1("SSL_free", session)
+        return 0
+    end
+
+    fn attach(conn: *tcp.Conn, session: int)
+    begin
+        conn.session := session
+        conn.receive := &receive
+        conn.transmit := &transmit
+        conn.shutdown := &shutdown
+    end
+
+    // Starts TLS as the client on a connected tcp.Conn; host is the name the certificate must carry. 1 on success;
+    // on failure the connection is closed and problem() says why.
+    fn start_client(ctx: *tls.Context, conn: *tcp.Conn, host: string): int
+    begin
+        last_problem := ""
+        if ctx.handle = 0 {
+            tcp.close(conn)
+            if str.length(last_problem) = 0 { last_problem := "no TLS context" }
+            return 0
+        }
+        openssl.clear_errors()
+        var session: int := ssl_call1("SSL_new", ctx.handle)
+        if session = 0 {
+            tcp.close(conn)
+            return fail("cannot create a TLS session")
+        }
+        ssl_call2("SSL_set_fd", session, conn.fd)
+        // SNI (SSL_set_tlsext_host_name = SSL_ctrl(s, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, name));
+        // not for IP addresses
+        if ip.valid(host) = 0 { ssl_call4("SSL_ctrl", session, 55, 0, ffi.cstr(host)) }
+        ssl_call2("SSL_set1_host", session, ffi.cstr(host))
+        if ffi.int32(ssl_call1("SSL_connect", session)) != 1 {
+            var verify: int := ssl_call1("SSL_get_verify_result", session)
+            var message: string := "TLS handshake with " + host + " failed"
+            if verify != 0 { message := "the certificate of " + host + " is not trusted: " + openssl.text_at(ffi.call1(openssl.crypto("X509_verify_cert_error_string"), verify)) }
+            fail(message)
+            ssl_call1("SSL_free", session)
+            tcp.close(conn)
+            return 0
+        }
+        attach(conn, session)
+        return 1
+    end
+
+    // Connects to host:port and starts TLS. On failure the connection has fd < 0 (tcp.ok is 0) and problem() says why.
+    fn connect(ctx: *tls.Context, host: string, port: int): *tcp.Conn
+    begin
+        var address: string := dns.resolve(host)
+        if str.length(address) = 0 {
+            last_problem := "cannot resolve host " + host
+            return tcp.wrap(-1)
+        }
+        var conn: *tcp.Conn := tcp.connect(address, port)
+        if tcp.ok(conn) = 0 {
+            last_problem := "cannot connect to " + host + ":" + str.number(port)
+            return conn
+        }
+        start_client(ctx, conn, host)
+        return conn
+    end
+
+    // Server side: runs the TLS handshake on an accepted connection. 1 on success; on failure the connection is closed.
+    fn accept(ctx: *tls.Context, conn: *tcp.Conn): int
+    begin
+        last_problem := ""
+        if ctx.handle = 0 || tcp.ok(conn) = 0 {
+            tcp.close(conn)
+            last_problem := "no TLS context or connection"
+            return 0
+        }
+        openssl.clear_errors()
+        var session: int := ssl_call1("SSL_new", ctx.handle)
+        if session = 0 {
+            tcp.close(conn)
+            return fail("cannot create a TLS session")
+        }
+        ssl_call2("SSL_set_fd", session, conn.fd)
+        if ffi.int32(ssl_call1("SSL_accept", session)) != 1 {
+            fail("TLS handshake failed")
+            ssl_call1("SSL_free", session)
+            tcp.close(conn)
+            return 0
+        }
+        attach(conn, session)
+        return 1
+    end
+
+    // "TLSv1.3" ("" for a plain connection).
+    fn version(conn: *tcp.Conn): string
+    begin
+        if conn.session = 0 { return "" }
+        return openssl.text_at(ssl_call1("SSL_get_version", conn.session))
+    end
+
+    // The key exchange group, e.g. "X25519MLKEM768" ("" for a plain connection or an OpenSSL older than 3.2).
+    fn group(conn: *tcp.Conn): string
+    begin
+        if conn.session = 0 || openssl.ssl("SSL_get0_group_name") = 0 { return "" }
+        return openssl.text_at(ssl_call1("SSL_get0_group_name", conn.session))
+    end
+
+    // The cipher suite, e.g. "TLS_AES_256_GCM_SHA384".
+    fn cipher(conn: *tcp.Conn): string
+    begin
+        if conn.session = 0 { return "" }
+        return openssl.text_at(ffi.call1(openssl.ssl("SSL_CIPHER_get_name"), ssl_call1("SSL_get_current_cipher", conn.session)))
+    end
+
+    // 1 when the key exchange was post-quantum (an ML-KEM group), so recorded traffic stays safe from future
+    // quantum computers ("harvest now, decrypt later").
+    fn post_quantum(conn: *tcp.Conn): int
+    begin
+        var name: string := group(conn)
+        var index: int := 0
+        while index + 5 <= str.length(name) {
+            if str.slice(name, index, index + 5) = "MLKEM" { return 1 }
+            index := index + 1
+        }
+        return 0
+    end
+end

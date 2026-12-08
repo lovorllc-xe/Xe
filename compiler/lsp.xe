@@ -303,13 +303,17 @@ begin
     begin
         var path: string := uriPath(uri)
         var directory: string := directoryOfPath(path)
-        var temporary: string := directory + "/.xe-lsp-check.xe"
-        var report: string := "/tmp/xe-lsp-report-" + str.number(syscall.invoke3(39, 0, 0, 0)) + ".txt"
+        // the unsaved text is checked from a private folder (not the project, where editors and version
+        // control would see it); --library-path finds the files it uses beside the real one
+        var scratch: string := "/tmp/xe-lsp-" + str.number(syscall.invoke3(39, 0, 0, 0))
+        process.run("mkdir -p '" + scratch + "'")
+        var temporary: string := scratch + "/.xe-lsp-check.xe"
+        var report: string := scratch + "/report.txt"
         file.write(temporary, text)
-        var command: string := "'" + server.executable + "' --check " + checkFiles(path, directory, temporary) + " -q 2> '" + report + "' > /dev/null"
+        var command: string := "'" + server.executable + "' --check " + checkFiles(path, directory, temporary) + " --library-path '" + directory + "' -q 2> '" + report + "' > /dev/null"
         process.run("XE_HOME='" + server.home + "' " + command)
         var output: string := file.read(report)
-        process.run("rm -f '" + temporary + "' '" + report + "'")
+        process.run("rm -rf '" + scratch + "'")
         var items: string := str.builder("")
         var first: int := 1
         var start: int := 0

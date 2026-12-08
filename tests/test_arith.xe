@@ -1,0 +1,920 @@
+// Integer arithmetic: division and remainder by constants (the optimizing back end turns them into multiplications
+// and shifts) and multiplication by small constants (lea) against the same operation on a run-time value.
+// Generated: one check per constant over about 2000 values, including the extremes.
+
+global failures: int := 0
+global checks: int := 0
+global samples: [2048]int
+global count: int := 0
+global hidden: [64]int
+
+fn expect(name: string, ok: int)
+begin
+    checks := checks + 1
+    if ok = 0 {
+        writeln("FAIL ", name)
+        failures := failures + 1
+    }
+end
+
+fn add(value: int)
+begin
+    samples[count] := value
+    count := count + 1
+end
+
+fn fill()
+begin
+    for i := -600 to 600 { add(i) }
+    var big: int := 9223372036854775807
+    var small: int := -9223372036854775807 - 1
+    add(big)
+    add(big - 1)
+    add(small + 1)
+    add(small)
+    var p: int := 1
+    for k := 1 to 62 {
+        p := p * 2
+        add(p)
+        add(p - 1)
+        add(p + 1)
+        add(-p)
+        add(-p + 1)
+    }
+    var x: int := 88172645463325252
+    while count < 2048 {
+        x := x ^ (x << 13)
+        x := x ^ ((x >> 7) & 144115188075855871)
+        x := x ^ (x << 17)
+        add(x)
+    }
+end
+
+fn div_1(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 1 != v / d { return 0 }
+        if v % 1 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_2(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 2 != v / d { return 0 }
+        if v % 2 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_3(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 3 != v / d { return 0 }
+        if v % 3 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_4(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 4 != v / d { return 0 }
+        if v % 4 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_5(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 5 != v / d { return 0 }
+        if v % 5 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_6(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 6 != v / d { return 0 }
+        if v % 6 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_7(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 7 != v / d { return 0 }
+        if v % 7 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_8(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 8 != v / d { return 0 }
+        if v % 8 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_9(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 9 != v / d { return 0 }
+        if v % 9 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_10(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 10 != v / d { return 0 }
+        if v % 10 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_11(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 11 != v / d { return 0 }
+        if v % 11 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_12(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 12 != v / d { return 0 }
+        if v % 12 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_13(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 13 != v / d { return 0 }
+        if v % 13 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_15(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 15 != v / d { return 0 }
+        if v % 15 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_16(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 16 != v / d { return 0 }
+        if v % 16 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_17(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 17 != v / d { return 0 }
+        if v % 17 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_24(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 24 != v / d { return 0 }
+        if v % 24 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_25(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 25 != v / d { return 0 }
+        if v % 25 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_31(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 31 != v / d { return 0 }
+        if v % 31 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_32(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 32 != v / d { return 0 }
+        if v % 32 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_60(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 60 != v / d { return 0 }
+        if v % 60 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_64(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 64 != v / d { return 0 }
+        if v % 64 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_100(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 100 != v / d { return 0 }
+        if v % 100 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_127(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 127 != v / d { return 0 }
+        if v % 127 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_128(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 128 != v / d { return 0 }
+        if v % 128 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_255(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 255 != v / d { return 0 }
+        if v % 255 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_256(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 256 != v / d { return 0 }
+        if v % 256 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_641(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 641 != v / d { return 0 }
+        if v % 641 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_1000(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 1000 != v / d { return 0 }
+        if v % 1000 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_1024(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 1024 != v / d { return 0 }
+        if v % 1024 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_3600(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 3600 != v / d { return 0 }
+        if v % 3600 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_65536(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 65536 != v / d { return 0 }
+        if v % 65536 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_86400(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 86400 != v / d { return 0 }
+        if v % 86400 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_1000000(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 1000000 != v / d { return 0 }
+        if v % 1000000 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_1000000007(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 1000000007 != v / d { return 0 }
+        if v % 1000000007 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_2147483647(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 2147483647 != v / d { return 0 }
+        if v % 2147483647 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_4294967296(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 4294967296 != v / d { return 0 }
+        if v % 4294967296 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_1099511627776(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 1099511627776 != v / d { return 0 }
+        if v % 1099511627776 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_4611686018427387904(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / 4611686018427387904 != v / d { return 0 }
+        if v % 4611686018427387904 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_m1(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v != -9223372036854775807 - 1 {
+            if v / -1 != v / d { return 0 }
+            if v % -1 != v % d { return 0 }
+        }
+    }
+    return 1
+end
+
+fn div_m2(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / -2 != v / d { return 0 }
+        if v % -2 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_m3(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / -3 != v / d { return 0 }
+        if v % -3 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_m7(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / -7 != v / d { return 0 }
+        if v % -7 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_m8(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / -8 != v / d { return 0 }
+        if v % -8 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_m10(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / -10 != v / d { return 0 }
+        if v % -10 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn div_m1000(values: *[2048]int, size: int, d: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v / -1000 != v / d { return 0 }
+        if v % -1000 != v % d { return 0 }
+    }
+    return 1
+end
+
+fn mul_2(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 2 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_3(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 3 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_4(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 4 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_5(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 5 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_6(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 6 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_7(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 7 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_8(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 8 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_9(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 9 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_10(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 10 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_11(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 11 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_12(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 12 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_13(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 13 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_15(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 15 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_16(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 16 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_17(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 17 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_24(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 24 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_25(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 25 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_31(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 31 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_33(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 33 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_40(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 40 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_45(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 45 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_63(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 63 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_65(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 65 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_72(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 72 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_80(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 80 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_100(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * 100 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_m3(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * -3 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn mul_m9(values: *[2048]int, size: int, m: int): int
+begin
+    for i := 0 to size - 1 {
+        var v: int := (*values)[i]
+        if v * -9 != v * m { return 0 }
+    }
+    return 1
+end
+
+fn main(): int
+begin
+    fill()
+    hidden[0] := 1
+    hidden[1] := 2
+    hidden[2] := 3
+    hidden[3] := 4
+    hidden[4] := 5
+    hidden[5] := 6
+    hidden[6] := 7
+    hidden[7] := 8
+    hidden[8] := 9
+    hidden[9] := 10
+    hidden[10] := 11
+    hidden[11] := 12
+    hidden[12] := 13
+    hidden[13] := 15
+    hidden[14] := 16
+    hidden[15] := 17
+    hidden[16] := 24
+    hidden[17] := 25
+    hidden[18] := 31
+    hidden[19] := 32
+    hidden[20] := 60
+    hidden[21] := 64
+    hidden[22] := 100
+    hidden[23] := 127
+    hidden[24] := 128
+    hidden[25] := 255
+    hidden[26] := 256
+    hidden[27] := 641
+    hidden[28] := 1000
+    hidden[29] := 1024
+    hidden[30] := 3600
+    hidden[31] := 65536
+    hidden[32] := 86400
+    hidden[33] := 1000000
+    hidden[34] := 1000000007
+    hidden[35] := 2147483647
+    hidden[36] := 4294967296
+    hidden[37] := 1099511627776
+    hidden[38] := 4611686018427387904
+    hidden[39] := -1
+    hidden[40] := -2
+    hidden[41] := -3
+    hidden[42] := -7
+    hidden[43] := -8
+    hidden[44] := -10
+    hidden[45] := -1000
+    expect("/ and % by 1", div_1(&samples, count, hidden[0]))
+    expect("/ and % by 2", div_2(&samples, count, hidden[1]))
+    expect("/ and % by 3", div_3(&samples, count, hidden[2]))
+    expect("/ and % by 4", div_4(&samples, count, hidden[3]))
+    expect("/ and % by 5", div_5(&samples, count, hidden[4]))
+    expect("/ and % by 6", div_6(&samples, count, hidden[5]))
+    expect("/ and % by 7", div_7(&samples, count, hidden[6]))
+    expect("/ and % by 8", div_8(&samples, count, hidden[7]))
+    expect("/ and % by 9", div_9(&samples, count, hidden[8]))
+    expect("/ and % by 10", div_10(&samples, count, hidden[9]))
+    expect("/ and % by 11", div_11(&samples, count, hidden[10]))
+    expect("/ and % by 12", div_12(&samples, count, hidden[11]))
+    expect("/ and % by 13", div_13(&samples, count, hidden[12]))
+    expect("/ and % by 15", div_15(&samples, count, hidden[13]))
+    expect("/ and % by 16", div_16(&samples, count, hidden[14]))
+    expect("/ and % by 17", div_17(&samples, count, hidden[15]))
+    expect("/ and % by 24", div_24(&samples, count, hidden[16]))
+    expect("/ and % by 25", div_25(&samples, count, hidden[17]))
+    expect("/ and % by 31", div_31(&samples, count, hidden[18]))
+    expect("/ and % by 32", div_32(&samples, count, hidden[19]))
+    expect("/ and % by 60", div_60(&samples, count, hidden[20]))
+    expect("/ and % by 64", div_64(&samples, count, hidden[21]))
+    expect("/ and % by 100", div_100(&samples, count, hidden[22]))
+    expect("/ and % by 127", div_127(&samples, count, hidden[23]))
+    expect("/ and % by 128", div_128(&samples, count, hidden[24]))
+    expect("/ and % by 255", div_255(&samples, count, hidden[25]))
+    expect("/ and % by 256", div_256(&samples, count, hidden[26]))
+    expect("/ and % by 641", div_641(&samples, count, hidden[27]))
+    expect("/ and % by 1000", div_1000(&samples, count, hidden[28]))
+    expect("/ and % by 1024", div_1024(&samples, count, hidden[29]))
+    expect("/ and % by 3600", div_3600(&samples, count, hidden[30]))
+    expect("/ and % by 65536", div_65536(&samples, count, hidden[31]))
+    expect("/ and % by 86400", div_86400(&samples, count, hidden[32]))
+    expect("/ and % by 1000000", div_1000000(&samples, count, hidden[33]))
+    expect("/ and % by 1000000007", div_1000000007(&samples, count, hidden[34]))
+    expect("/ and % by 2147483647", div_2147483647(&samples, count, hidden[35]))
+    expect("/ and % by 4294967296", div_4294967296(&samples, count, hidden[36]))
+    expect("/ and % by 1099511627776", div_1099511627776(&samples, count, hidden[37]))
+    expect("/ and % by 4611686018427387904", div_4611686018427387904(&samples, count, hidden[38]))
+    expect("/ and % by -1", div_m1(&samples, count, hidden[39]))
+    expect("/ and % by -2", div_m2(&samples, count, hidden[40]))
+    expect("/ and % by -3", div_m3(&samples, count, hidden[41]))
+    expect("/ and % by -7", div_m7(&samples, count, hidden[42]))
+    expect("/ and % by -8", div_m8(&samples, count, hidden[43]))
+    expect("/ and % by -10", div_m10(&samples, count, hidden[44]))
+    expect("/ and % by -1000", div_m1000(&samples, count, hidden[45]))
+    hidden[63 - 0] := 2
+    expect("* by 2", mul_2(&samples, count, hidden[63 - 0]))
+    hidden[63 - 1] := 3
+    expect("* by 3", mul_3(&samples, count, hidden[63 - 1]))
+    hidden[63 - 2] := 4
+    expect("* by 4", mul_4(&samples, count, hidden[63 - 2]))
+    hidden[63 - 3] := 5
+    expect("* by 5", mul_5(&samples, count, hidden[63 - 3]))
+    hidden[63 - 4] := 6
+    expect("* by 6", mul_6(&samples, count, hidden[63 - 4]))
+    hidden[63 - 5] := 7
+    expect("* by 7", mul_7(&samples, count, hidden[63 - 5]))
+    hidden[63 - 6] := 8
+    expect("* by 8", mul_8(&samples, count, hidden[63 - 6]))
+    hidden[63 - 7] := 9
+    expect("* by 9", mul_9(&samples, count, hidden[63 - 7]))
+    hidden[63 - 8] := 10
+    expect("* by 10", mul_10(&samples, count, hidden[63 - 8]))
+    hidden[63 - 9] := 11
+    expect("* by 11", mul_11(&samples, count, hidden[63 - 9]))
+    hidden[63 - 10] := 12
+    expect("* by 12", mul_12(&samples, count, hidden[63 - 10]))
+    hidden[63 - 11] := 13
+    expect("* by 13", mul_13(&samples, count, hidden[63 - 11]))
+    hidden[63 - 12] := 15
+    expect("* by 15", mul_15(&samples, count, hidden[63 - 12]))
+    hidden[63 - 13] := 16
+    expect("* by 16", mul_16(&samples, count, hidden[63 - 13]))
+    hidden[63 - 14] := 17
+    expect("* by 17", mul_17(&samples, count, hidden[63 - 14]))
+    hidden[63 - 15] := 24
+    expect("* by 24", mul_24(&samples, count, hidden[63 - 15]))
+    hidden[63 - 16] := 25
+    expect("* by 25", mul_25(&samples, count, hidden[63 - 16]))
+    hidden[63 - 17] := 31
+    expect("* by 31", mul_31(&samples, count, hidden[63 - 17]))
+    hidden[63 - 18] := 33
+    expect("* by 33", mul_33(&samples, count, hidden[63 - 18]))
+    hidden[63 - 19] := 40
+    expect("* by 40", mul_40(&samples, count, hidden[63 - 19]))
+    hidden[63 - 20] := 45
+    expect("* by 45", mul_45(&samples, count, hidden[63 - 20]))
+    hidden[63 - 21] := 63
+    expect("* by 63", mul_63(&samples, count, hidden[63 - 21]))
+    hidden[63 - 22] := 65
+    expect("* by 65", mul_65(&samples, count, hidden[63 - 22]))
+    hidden[63 - 23] := 72
+    expect("* by 72", mul_72(&samples, count, hidden[63 - 23]))
+    hidden[63 - 24] := 80
+    expect("* by 80", mul_80(&samples, count, hidden[63 - 24]))
+    hidden[63 - 25] := 100
+    expect("* by 100", mul_100(&samples, count, hidden[63 - 25]))
+    hidden[63 - 26] := -3
+    expect("* by -3", mul_m3(&samples, count, hidden[63 - 26]))
+    hidden[63 - 27] := -9
+    expect("* by -9", mul_m9(&samples, count, hidden[63 - 27]))
+    writeln(checks - failures, "/", checks, " arithmetic checks passed")
+    return failures
+end

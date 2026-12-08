@@ -1,0 +1,6 @@
+// expect: unterminated string literal
+fn main(): int
+begin
+    var s: string := "open
+    return 0
+end

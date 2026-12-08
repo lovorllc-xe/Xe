@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the tests for Windows (xe --build ... -p win) and runs them under Wine, comparing their output with
-# the Linux build's. Needs llvm-mc, llvm-dlltool, lld-link and wine. Tests that exercise Linux-only features
+# the Linux build's. Needs wine. Tests that exercise Linux-only features
 # (sockets, epoll, inotify, file mappings, Vulkan, directory walking) are skipped.
 set -u
 script_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -9,7 +9,7 @@ xe_command="${XE:-$project_dir/build/xe}"
 export XE_HOME="${XE_HOME:-$project_dir}"
 temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/xe-wintests.XXXXXX")"
 trap 'rm -rf "$temp_dir"' EXIT
-skip=" "
+skip=" lib_security_test "   # OpenSSL (tls, https, pqc, crypt) is loaded on Linux only
 passed=0; failed=0; skipped=0
 for source_file in "$script_dir"/*.xe; do
     name="$(basename "$source_file" .xe)"

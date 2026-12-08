@@ -1,0 +1,5 @@
+// expect: the program has no 'fn main(): int'
+fn helper(): int
+begin
+    return 0
+end
